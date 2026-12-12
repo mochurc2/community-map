@@ -112,11 +112,14 @@ export const matchesAgeRange = (pin, ageRange) => {
  * Check if a pin matches the interest tag filter
  */
 export const matchesInterestSelection = (pin, filterInterestTags, isInterestApproved) => {
-  const approvedInterests = (pin.interest_tags || []).filter(isInterestApproved);
-  return (
-    filterInterestTags.length === 0 ||
-    filterInterestTags.some((opt) => approvedInterests.includes(opt))
+  if (filterInterestTags.length === 0) return true;
+  const approvedNormalized = new Set(
+    (pin.interest_tags || [])
+      .filter(isInterestApproved)
+      .map(normalizeLabel)
+      .filter(Boolean)
   );
+  return filterInterestTags.some((opt) => approvedNormalized.has(normalizeLabel(opt)));
 };
 
 /**

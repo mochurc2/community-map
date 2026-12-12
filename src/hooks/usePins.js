@@ -143,18 +143,19 @@ export function usePins(filters, isInterestApproved, enabled = true) {
       ? "Pending count unavailable"
       : `${typeof pendingPinsCount === "number" ? pendingPinsCount : 0} Pins pending!`;
 
-  // Calculate interest popularity for sorting
+  // Calculate interest popularity for sorting (approved tags only)
   const interestPopularity = useMemo(() => {
     const counts = new Map();
     pins.forEach((pin) => {
       (pin.interest_tags || []).forEach((tag) => {
+        if (isInterestApproved && !isInterestApproved(tag)) return;
         const normalized = normalizeLabel(tag);
         if (!normalized) return;
         counts.set(normalized, (counts.get(normalized) || 0) + 1);
       });
     });
     return counts;
-  }, [pins]);
+  }, [isInterestApproved, pins]);
 
   // Calculate contact method popularity for sorting
   const contactPopularity = useMemo(() => {

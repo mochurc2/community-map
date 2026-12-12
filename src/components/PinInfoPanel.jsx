@@ -20,16 +20,42 @@ function formatSeekingList(list) {
  * @param {Object} props
  * @param {Object} props.pin - The selected pin object
  * @param {Function} props.isInterestApproved - Callback to check if interest tag is approved
+ * @param {Function} [props.getApprovedInterestLabel] - Optional callback returning canonical approved label
  * @param {boolean} [props.showAllInterests=false] - When true, bypass interest approval filter
  */
-export function PinInfoPanel({ pin, isInterestApproved, showAllInterests = false }) {
+export function PinInfoPanel({
+  pin,
+  isInterestApproved,
+  getApprovedInterestLabel,
+  showAllInterests = false,
+}) {
   if (!pin) return null;
 
   const selectedSeeking = Array.isArray(pin.seeking) ? pin.seeking : [];
-  const interestFilter = showAllInterests ? () => true : isInterestApproved || (() => true);
-  const selectedInterestTags = Array.isArray(pin.interest_tags)
-    ? pin.interest_tags.filter(interestFilter)
-    : [];
+  const rawInterests = Array.isArray(pin.interest_tags) ? pin.interest_tags : [];
+
+  const selectedInterestTags = (() => {
+    const seen = new Set();
+    const result = [];
+    rawInterests.forEach((rawTag) => {
+      const trimmed = rawTag?.toString?.().trim();
+      if (!trimmed) return;
+      if (!showAllInterests) {
+        const approved = isInterestApproved ? isInterestApproved(trimmed) : false;
+        if (!approved) return;
+      }
+      const canonical =
+        !showAllInterests && getApprovedInterestLabel
+          ? getApprovedInterestLabel(trimmed) || trimmed
+          : trimmed;
+      const key = canonical.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      result.push(canonical);
+    });
+    return result;
+  })();
+
   const pinContactLinks = Object.entries(pin.contact_methods || {})
     .filter(([channel]) => !channel.startsWith("__"))
     .map(([channel, value]) => buildContactLink(channel, value))

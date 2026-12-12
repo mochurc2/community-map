@@ -89,6 +89,7 @@ function AppContent({ hasTurnstileSession = false }) {
     bubbleOptions,
     customInterestOptions,
     isInterestApproved,
+    getApprovedInterestLabel,
     handleCustomOption,
   } = bubbleOptionsHook;
 
@@ -574,7 +575,11 @@ function AppContent({ hasTurnstileSession = false }) {
                   navDisabled={!canNavigatePins}
                   reportButton={<ReportPinButton pin={visibleSelectedPin} />}
                 >
-                  <PinInfoPanel pin={visibleSelectedPin} isInterestApproved={isInterestApproved} />
+                  <PinInfoPanel
+                    pin={visibleSelectedPin}
+                    isInterestApproved={isInterestApproved}
+                    getApprovedInterestLabel={getApprovedInterestLabel}
+                  />
                 </PinCard>
               )}
             </div>
@@ -614,7 +619,11 @@ function AppContent({ hasTurnstileSession = false }) {
                   navDisabled={!canNavigatePins}
                   reportButton={<ReportPinButton pin={visibleSelectedPin} />}
                 >
-                  <PinInfoPanel pin={visibleSelectedPin} isInterestApproved={isInterestApproved} />
+                  <PinInfoPanel
+                    pin={visibleSelectedPin}
+                    isInterestApproved={isInterestApproved}
+                    getApprovedInterestLabel={getApprovedInterestLabel}
+                  />
                 </PinCard>
               )}
 

@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import {
   ensurePendingBubbleOption,
   fetchBubbleOptions,
+  getDefaultApprovedLabelMap,
   getDefaultBubbleOptions,
   getDefaultStatusMap,
 } from '../components/bubbleOptions';
@@ -12,7 +13,14 @@ import {
  */
 export function useBubbleOptions({ enabled = true } = {}) {
   const [bubbleOptions, setBubbleOptions] = useState(getDefaultBubbleOptions);
-  const [bubbleStatusMap, setBubbleStatusMap] = useState(getDefaultStatusMap);
+  const [bubbleStatusMap, setBubbleStatusMap] = useState(() => {
+    const base = getDefaultStatusMap();
+    return enabled ? { ...base, interest_tags: {} } : base;
+  });
+  const [approvedLabelMap, setApprovedLabelMap] = useState(() => {
+    const base = getDefaultApprovedLabelMap();
+    return enabled ? { ...base, interest_tags: {} } : base;
+  });
   const [customInterestOptions, setCustomInterestOptions] = useState([]);
 
   useEffect(() => {
@@ -21,15 +29,17 @@ export function useBubbleOptions({ enabled = true } = {}) {
     let isCancelled = false;
 
     fetchBubbleOptions()
-      .then(({ options, statusMap }) => {
+      .then(({ options, statusMap, approvedLabelMap: nextLabelMap }) => {
         if (isCancelled) return;
         setBubbleOptions(options);
         setBubbleStatusMap(statusMap);
+        setApprovedLabelMap(nextLabelMap);
       })
       .catch(() => {
         if (isCancelled) return;
         setBubbleOptions(getDefaultBubbleOptions());
         setBubbleStatusMap(getDefaultStatusMap());
+        setApprovedLabelMap(getDefaultApprovedLabelMap());
       });
 
     return () => {
@@ -38,8 +48,22 @@ export function useBubbleOptions({ enabled = true } = {}) {
   }, [enabled]);
 
   const isInterestApproved = useCallback(
-    (label) => bubbleStatusMap.interest_tags?.[label?.toLowerCase?.() || ""] === "approved",
+    (label) => {
+      const normalized = label?.toString?.().trim().toLowerCase() || "";
+      if (!normalized) return false;
+      return bubbleStatusMap.interest_tags?.[normalized] === "approved";
+    },
     [bubbleStatusMap.interest_tags]
+  );
+
+  const getApprovedInterestLabel = useCallback(
+    (label) => {
+      const normalized = label?.toString?.().trim().toLowerCase() || "";
+      if (!normalized) return null;
+      if (bubbleStatusMap.interest_tags?.[normalized] !== "approved") return null;
+      return approvedLabelMap.interest_tags?.[normalized] || label.toString().trim();
+    },
+    [approvedLabelMap.interest_tags, bubbleStatusMap.interest_tags]
   );
 
   const handleCustomOption = useCallback(async (field, option) => {
@@ -52,10 +76,15 @@ export function useBubbleOptions({ enabled = true } = {}) {
         return exists ? prev : [...prev, normalized];
       });
 
-      setBubbleStatusMap((prev) => ({
-        ...prev,
-        interest_tags: { ...prev.interest_tags, [normalized.toLowerCase()]: "pending" },
-      }));
+      // Only mark pending locally if not already approved in bubble_options
+      setBubbleStatusMap((prev) => {
+        const key = normalized.toLowerCase();
+        if (prev.interest_tags?.[key] === "approved") return prev;
+        return {
+          ...prev,
+          interest_tags: { ...prev.interest_tags, [key]: "pending" },
+        };
+      });
 
       try {
         await ensurePendingBubbleOption(field, normalized);
@@ -78,6 +107,7 @@ export function useBubbleOptions({ enabled = true } = {}) {
     bubbleStatusMap,
     customInterestOptions,
     isInterestApproved,
+    getApprovedInterestLabel,
     handleCustomOption,
   };
 }

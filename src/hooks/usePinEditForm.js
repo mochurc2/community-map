@@ -18,8 +18,26 @@ const getBaseEmoji = (emoji) => {
   );
 };
 
-const SAVE_SUCCESS_MESSAGE = "Your edits have been saved. Your pin is now pending review.";
+const SAVE_PENDING_MESSAGE = "Your edits have been saved. Your pin is now pending review.";
+const SAVE_LIVE_MESSAGE = "Your changes have been saved and are live on the map!";
 const LINK_ERROR_MESSAGE = "Error: your pin has been deleted or there is a problem with your link.";
+
+const normalizeStringList = (arr) =>
+  Array.from(
+    new Set(
+      (Array.isArray(arr) ? arr : [])
+        .map((val) => (val ?? "").toString().trim().toLowerCase())
+        .filter(Boolean)
+    )
+  ).sort();
+
+const normalizeContactObject = (obj) => {
+  const entries = Object.entries(obj || {})
+    .filter(([k, v]) => !k.startsWith("__") && v !== null && v !== undefined && String(v).trim() !== "")
+    .map(([k, v]) => [k, String(v).trim()])
+    .sort(([a], [b]) => a.localeCompare(b));
+  return Object.fromEntries(entries);
+};
 
 const emptyLocation = null;
 
@@ -282,17 +300,30 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
     const comparer = (a, b) => JSON.stringify(a ?? null) !== JSON.stringify(b ?? null);
 
     if (form.icon && form.icon !== initialPin.icon) patch.icon = form.icon;
-    if (form.nickname.trim() && form.nickname.trim() !== initialPin.nickname) {
-      if (form.nickname.trim().length > 12) throw new Error("Nickname must be 12 characters or fewer.");
-      if (EMOJI_REGEX.test(form.nickname.trim())) throw new Error("Nicknames cannot include emoji characters.");
-      patch.nickname = form.nickname.trim();
+
+    const nextNickname = (form.nickname || "").trim();
+    const initialNickname = (initialPin.nickname || "").trim();
+    if (nextNickname && nextNickname !== initialNickname) {
+      if (nextNickname.length > 12) throw new Error("Nickname must be 12 characters or fewer.");
+      if (EMOJI_REGEX.test(nextNickname)) throw new Error("Nicknames cannot include emoji characters.");
+      patch.nickname = nextNickname;
     }
+
     if (form.age && numAge !== initialPin.age) patch.age = numAge;
-    if (comparer(form.genders, initialPin.genders)) patch.genders = form.genders;
+    if (comparer(normalizeStringList(form.genders), normalizeStringList(initialPin.genders))) {
+      patch.genders = form.genders;
+    }
     if (baseGender && baseGender !== initialPin.gender_identity) patch.gender_identity = baseGender;
-    if (comparer(form.seeking, initialPin.seeking)) patch.seeking = form.seeking;
-    if (comparer(form.interest_tags, initialPin.interest_tags)) patch.interest_tags = form.interest_tags;
-    if (form.note !== initialPin.note) patch.note = form.note || null;
+    if (comparer(normalizeStringList(form.seeking), normalizeStringList(initialPin.seeking))) {
+      patch.seeking = form.seeking;
+    }
+    if (comparer(normalizeStringList(form.interest_tags), normalizeStringList(initialPin.interest_tags))) {
+      patch.interest_tags = form.interest_tags;
+    }
+
+    const nextNote = (form.note || "").trim() || null;
+    const initialNote = (initialPin.note || "").trim() || null;
+    if (nextNote !== initialNote) patch.note = nextNote;
 
     // contact_methods from selected channels
     const filteredContacts =
@@ -307,17 +338,24 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
         });
         return next;
       })();
-    if (comparer(filteredContacts, initialPin.contact_methods)) {
+    if (comparer(normalizeContactObject(filteredContacts), normalizeContactObject(initialPin.contact_methods))) {
       patch.contact_methods = filteredContacts;
     }
 
     const isoCountry = (form.country || form.country_code || "").trim().toUpperCase();
-    if (isoCountry && isoCountry !== (initialPin.country || "").toUpperCase()) {
+    const initialCountry = (initialPin.country || initialPin.country_code || "").trim().toUpperCase();
+    if (isoCountry && isoCountry !== initialCountry) {
       patch.country = isoCountry;
       patch.country_code = isoCountry;
     }
-    if (form.city !== initialPin.city) patch.city = form.city || null;
-    if (form.state_province !== initialPin.state_province) patch.state_province = form.state_province || null;
+
+    const nextCity = (form.city || "").trim() || null;
+    const initialCity = (initialPin.city || "").trim() || null;
+    if (nextCity !== initialCity) patch.city = nextCity;
+
+    const nextState = (form.state_province || "").trim() || null;
+    const initialState = (initialPin.state_province || "").trim() || null;
+    if (nextState !== initialState) patch.state_province = nextState;
 
     if (Boolean(form.never_delete) !== Boolean(initialPin.never_delete)) {
       patch.never_delete = Boolean(form.never_delete);
@@ -344,6 +382,49 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
 
     return patch;
   };
+
+  const willRequireModeration = useMemo(() => {
+    if (!initialPin) return true;
+    if (initialPin.status !== "approved") return true;
+
+    const nextNickname = (form.nickname || "").trim();
+    const initialNickname = (initialPin.nickname || "").trim();
+    if (nextNickname !== initialNickname) return true;
+
+    const nextNote = (form.note || "").trim() || null;
+    const initialNote = (initialPin.note || "").trim() || null;
+    if (nextNote !== initialNote) return true;
+
+    if (
+      JSON.stringify(normalizeStringList(form.interest_tags)) !==
+      JSON.stringify(normalizeStringList(initialPin.interest_tags))
+    ) {
+      return true;
+    }
+
+    const draftContacts = {};
+    (form.contact_channels || []).forEach((channel) => {
+      const val = (form.contact_methods || {})[channel];
+      if (val && String(val).trim() !== "") {
+        draftContacts[channel] = String(val).trim();
+      }
+    });
+    if (
+      JSON.stringify(normalizeContactObject(draftContacts)) !==
+      JSON.stringify(normalizeContactObject(initialPin.contact_methods))
+    ) {
+      return true;
+    }
+
+    return false;
+  }, [
+    form.contact_channels,
+    form.contact_methods,
+    form.interest_tags,
+    form.nickname,
+    form.note,
+    initialPin,
+  ]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -468,14 +549,23 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
       });
       if (rpcError) throw rpcError;
       const secretRotated = Boolean(updateResult?.secret_rotated);
+      const requiresModeration =
+        typeof updateResult?.requires_moderation === "boolean"
+          ? updateResult.requires_moderation
+          : updateResult?.pin?.status !== "approved";
+
       if (secretRotated && adminEmailNormalized) {
-        const rotationMsg = `We emailed a new private edit/delete link to ${adminEmailNormalized}. This link replaces the one you used.`;
+        const statusTail = requiresModeration
+          ? "Your pin is now pending review."
+          : "Your changes are live on the map.";
+        const rotationMsg = `We emailed a new private edit/delete link to ${adminEmailNormalized}. This link replaces the one you used. ${statusTail}`;
         setSuccess(rotationMsg);
         setCompletionMessage(rotationMsg);
         setHasCompleted(true);
       } else {
-        setSuccess(SAVE_SUCCESS_MESSAGE);
-        setCompletionMessage(SAVE_SUCCESS_MESSAGE);
+        const message = requiresModeration ? SAVE_PENDING_MESSAGE : SAVE_LIVE_MESSAGE;
+        setSuccess(message);
+        setCompletionMessage(message);
         setHasCompleted(true);
         await loadPin();
       }
@@ -580,6 +670,7 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
     interestOptionsForForm,
     contactOptionList,
     initialPin,
+    willRequireModeration,
   };
 }
 

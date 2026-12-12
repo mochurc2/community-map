@@ -31,6 +31,8 @@ export default function EditPinPanel({
   hasCompleted,
   completionMessage,
   hasAdminEmail,
+  willRequireModeration = true,
+  initialPin,
 }) {
   const orderedContactOptions = contactOptionList || bubbleOptions?.contact_methods || [];
 
@@ -62,7 +64,11 @@ export default function EditPinPanel({
   return (
     <div className="panel-body">
       <div className="panel-section">
-        <p className="muted">Edit your pin. Changes go back to pending for moderation.</p>
+        <p className="muted">
+          Edit your pin. Changes to location, icon, age, gender, interested in, or delete date apply
+          immediately; changes to nickname, interests, contact info, or note require moderator
+          approval.
+        </p>
         <div className="label location-label" style={{ marginTop: "0.35rem" }}>
           <div className="label-heading">
             <span>Location</span>
@@ -273,9 +279,17 @@ export default function EditPinPanel({
 
           {error && <p className="status error">{error}</p>}
           {success && <p className="status success">{success}</p>}
-          <p className="helper-text label-helper">
-            Saving will re-submit your pin for moderation.
-          </p>
+          {initialPin?.status === "approved" && !willRequireModeration ? (
+            <p className="status success" style={{ margin: 0 }}>
+              These updates apply immediately without needing moderator re-approval.
+            </p>
+          ) : (
+            <p className="status warning" style={{ margin: 0 }}>
+              {initialPin?.status === "approved"
+                ? "Changes to nickname, interests, note, or contact info will send your pin back to pending review."
+                : "Saving will keep your pin in the moderation queue until reviewed."}
+            </p>
+          )}
 
           <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
             <button type="submit" disabled={submitting} className="primary">
