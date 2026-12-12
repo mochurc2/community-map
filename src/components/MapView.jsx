@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { flushSync } from "react-dom";
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 
@@ -18,7 +17,6 @@ import {
   LABEL_MARGIN,
   LABEL_VERTICAL_GAP,
   ANIMATION_TIMING,
-  CLICK_TO_SPLIT_DELTA,
 } from "../mapConstants";
 
 const DEFAULT_EMOJI = "🙂";
@@ -642,16 +640,54 @@ const findDensestPoint = (points, radius = PIN_DIAMETER * 2) => {
   let best = null;
   let bestScore = -Infinity;
 
-  points.forEach((candidate) => {
-    let score = 0;
-    points.forEach((other) => {
-      const dx = candidate.x - other.x;
-      const dy = candidate.y - other.y;
-      const distSq = dx * dx + dy * dy;
-      if (distSq <= radiusSq) {
-        score += 1 - distSq / (radiusSq * 1.1);
+  if (points.length <= 80) {
+    points.forEach((candidate) => {
+      let score = 0;
+      points.forEach((other) => {
+        const dx = candidate.x - other.x;
+        const dy = candidate.y - other.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq <= radiusSq) {
+          score += 1 - distSq / (radiusSq * 1.1);
+        }
+      });
+      if (score > bestScore) {
+        bestScore = score;
+        best = candidate;
       }
     });
+    return best;
+  }
+
+  const cellSize = Math.max(1, radius);
+  const grid = new Map();
+  points.forEach((point) => {
+    const gx = Math.floor(point.x / cellSize);
+    const gy = Math.floor(point.y / cellSize);
+    const key = `${gx}:${gy}`;
+    if (!grid.has(key)) grid.set(key, []);
+    grid.get(key).push(point);
+  });
+
+  points.forEach((candidate) => {
+    const gx = Math.floor(candidate.x / cellSize);
+    const gy = Math.floor(candidate.y / cellSize);
+    let score = 0;
+    for (let dxCell = -1; dxCell <= 1; dxCell += 1) {
+      for (let dyCell = -1; dyCell <= 1; dyCell += 1) {
+        const bucket = grid.get(`${gx + dxCell}:${gy + dyCell}`);
+        if (!bucket) continue;
+        for (let k = 0; k < bucket.length; k += 1) {
+          const other = bucket[k];
+          const dx = candidate.x - other.x;
+          const dy = candidate.y - other.y;
+          const distSq = dx * dx + dy * dy;
+          if (distSq <= radiusSq) {
+            score += 1 - distSq / (radiusSq * 1.1);
+          }
+        }
+      }
+    }
     if (score > bestScore) {
       bestScore = score;
       best = candidate;
@@ -819,8 +855,14 @@ function MapView({
     return candidates[styleAttemptIndex] || null;
   }, [styleAttemptIndex, themeMode]);
   const projectionName = projection === "globe" ? "globe" : "mercator";
+  const projectionNameRef = useRef(projectionName);
+  useEffect(() => {
+    projectionNameRef.current = projectionName;
+  }, [projectionName]);
   const dataSignatureRef = useRef("");
   const animationFrameRef = useRef(null);
+  const rafLayoutIdRef = useRef(null);
+  const isMountedRef = useRef(true);
   const dataAnimationUntilRef = useRef(0);
   const activeTouchIdsRef = useRef(new Set());
   const cachedTouchEventsRef = useRef(new Map());
@@ -835,7 +877,15 @@ function MapView({
   const geolocationAttemptedRef = useRef(false);
   const onMapErrorRef = useRef(onMapError);
   const bounceTimersRef = useRef(new Map());
+  const bounceWaveTimeoutsRef = useRef(new Set());
   const bounceWaveTriggeredRef = useRef(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     onMapReadyRef.current = onMapReady;
@@ -1148,9 +1198,11 @@ function MapView({
   }, []);
 
   const scheduleBounce = useCallback((pinKey, delayMs = BOUNCE_INTERVAL_MS) => {
+    if (!isMountedRef.current) return;
     if (pinKey === null || pinKey === undefined) return;
     const timers = bounceTimersRef.current;
     const runBounce = () => {
+      if (!isMountedRef.current) return;
       setActiveBounces((prev) => {
         if (prev.has(pinKey)) return prev;
         const next = new Set(prev);
@@ -1159,6 +1211,7 @@ function MapView({
       });
 
       const endId = setTimeout(() => {
+        if (!isMountedRef.current) return;
         setActiveBounces((prev) => {
           if (!prev.has(pinKey)) return prev;
           const next = new Set(prev);
@@ -1205,6 +1258,8 @@ function MapView({
       if (entry?.endTimeout) clearTimeout(entry.endTimeout);
     });
     bounceTimersRef.current.clear();
+    bounceWaveTimeoutsRef.current.forEach((id) => clearTimeout(id));
+    bounceWaveTimeoutsRef.current.clear();
   }, []);
 
   useEffect(() => {
@@ -1242,13 +1297,17 @@ function MapView({
 
     bounceWaveTriggeredRef.current = true;
     const sorted = [...candidateNodes].sort((a, b) => b.x - a.x);
+    const waveTimers = bounceWaveTimeoutsRef.current;
     sorted.forEach((node, index) => {
       const key = pinBounceKey(node.pin);
-      if (key === null || key === undefined) return;
-      const waveDelay = index * 140;
-      setTimeout(() => {
-        scheduleBounce(key, 0);
-      }, waveDelay);
+      if (key !== null && key !== undefined) {
+        const waveDelay = index * 140;
+        const timerId = setTimeout(() => {
+          waveTimers.delete(timerId);
+          scheduleBounce(key, 0);
+        }, waveDelay);
+        waveTimers.add(timerId);
+      }
     });
   }, [mapLoaded, visualNodes, recentApprovedPins, scheduleBounce]);
 
@@ -1280,6 +1339,7 @@ function MapView({
       if (bounds.width < 10 || bounds.height < 10) return;
 
       const projected = [];
+      const viewportPad = PIN_DIAMETER * 6;
 
       combinedPins.forEach((pin) => {
         if (typeof pin.lat !== "number" || typeof pin.lng !== "number") return;
@@ -1290,6 +1350,16 @@ function MapView({
         if (isGlobeProjection && (visibilityAlpha <= GLOBE_VISIBILITY_THRESHOLD || visibilityAlpha < CLUSTER_EDGE_DROP_ALPHA)) return;
         const { x, y } = map.project([pin.lng, pin.lat]);
         if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        const isSelected = selectedPinId !== null && selectedPinId !== undefined && pin.id === selectedPinId;
+        if (
+          !isSelected &&
+          (x < -viewportPad ||
+            x > bounds.width + viewportPad ||
+            y < -viewportPad ||
+            y > bounds.height + viewportPad)
+        ) {
+          return;
+        }
         const labelText = formatLabelText(pin);
         projected.push({
           ...pin,
@@ -1297,18 +1367,16 @@ function MapView({
           x,
           y,
           labelText,
-          isSelected: selectedPinId !== null && selectedPinId !== undefined && pin.id === selectedPinId,
+          isSelected,
           visibilityAlpha,
         });
       });
 
       if (projected.length === 0) {
-        if (combinedPins.length === 0) {
-          applyVisualNodes([]);
-          applyLabelNodes([]);
-          lastGoodNodesRef.current = [];
-          lastGoodLabelsRef.current = [];
-        }
+        applyVisualNodes([]);
+        applyLabelNodes([]);
+        lastGoodNodesRef.current = [];
+        lastGoodLabelsRef.current = [];
         return;
       }
 
@@ -1485,14 +1553,10 @@ function MapView({
               .map((other) => other.idx)
           );
 
-          availableOffsets = availableOffsets.map((off, i, arr) => {
-            const neighbors = arr.reduce((count, other) => {
-              if (other.idx === off.idx) return count;
-              const dist = Math.hypot(off.dx - other.dx, off.dy - other.dy);
-              return dist <= spacing * 1.05 ? count + 1 : count;
-            }, 0);
-            return { ...off, neighborCount: neighbors };
-          });
+          availableOffsets = availableOffsets.map((off, i) => ({
+            ...off,
+            neighborCount: adjacency[i]?.length || 0,
+          }));
 
           const visiblePins = [...withAngles]
             .sort((a, b) => a.dist - b.dist || (a.pin.__order ?? 0) - (b.pin.__order ?? 0))
@@ -1574,7 +1638,6 @@ function MapView({
                 !usingPlus && off.idx === 0
                   ? (clusterPins.length <= 7 ? -16000 : -2200)
                   : 0;
-              const centerGuard = 0;
               const displacementPenalty =
                 occupiedOffsets.has(off.idx) && (!cached || cached.idx !== off.idx) ? 6000 : 0;
               const neighborBonus = !occupiedOffsets.has(off.idx) ? -off.neighborCount * 420 : 0;
@@ -1594,7 +1657,6 @@ function MapView({
                 cacheBonus +
                 cachePenalty +
                 centerBonus +
-                centerGuard +
                 displacementPenalty +
                 neighborBonus +
                 ownerPenalty +
@@ -1724,11 +1786,7 @@ function MapView({
                 const distSq = (node.x - other.x) ** 2 + (node.y - other.y) ** 2;
                 const collideDist = PIN_DIAMETER + CLUSTER_COLLISION_PADDING;
                 if (distSq <= collideDist * collideDist) {
-                  const repA = projected.findIndex((p) => uf.find(p.__idx) === node.clusterRoot);
-                  const repB = projected.findIndex((p) => uf.find(p.__idx) === other.clusterRoot);
-                  if (repA >= 0 && repB >= 0) {
-                    merged = uf.union(repA, repB) || merged;
-                  }
+                  merged = uf.union(node.clusterRoot, other.clusterRoot) || merged;
                 }
               });
             }
@@ -1805,6 +1863,10 @@ function MapView({
       lastGoodNodesRef.current = nodes;
       lastGoodLabelsRef.current = deduped;
       lastGoodCacheRef.current.set(dataSignatureRef.current, { nodes, labels: deduped });
+      if (lastGoodCacheRef.current.size > 10) {
+        const oldestKey = lastGoodCacheRef.current.keys().next().value;
+        if (oldestKey !== undefined) lastGoodCacheRef.current.delete(oldestKey);
+      }
       applyLabelNodes(
         deduped.map((label) => ({
           ...label,
@@ -1821,22 +1883,18 @@ function MapView({
     }
   }, [applyLabelNodes, applyVisualNodes, combinedPins, selectedPinId]);
 
-
-  // Microtask instead of rAF so pins stay in lockstep with the map frame.
+  // Coalesce layout updates via requestAnimationFrame so panning/zooming never blocks frames synchronously.
   const scheduleLayout = useCallback(() => {
     if (scheduledLayoutRef.current) return;
     scheduledLayoutRef.current = true;
     const run = () => {
       scheduledLayoutRef.current = false;
-      if (isMapMovingRef.current) {
-        // Force immediate paint while panning/zooming to avoid a frame of lag.
-        flushSync(computeLayout);
-      } else {
-        computeLayout();
-      }
+      rafLayoutIdRef.current = null;
+      if (!isMountedRef.current) return;
+      computeLayout();
     };
-    if (typeof queueMicrotask === "function") {
-      queueMicrotask(run);
+    if (typeof requestAnimationFrame === "function") {
+      rafLayoutIdRef.current = requestAnimationFrame(run);
     } else {
       Promise.resolve().then(run);
     }
@@ -1898,7 +1956,10 @@ function MapView({
             const baseStyle = await response.json();
             const styleClone = JSON.parse(JSON.stringify(baseStyle));
             return applyMutedBasemapPalette(styleClone, mapPalette);
-          })();
+          })().catch((err) => {
+            if (cacheKey) styleCache.delete(cacheKey);
+            throw err;
+          });
         if (!cached && cacheKey) styleCache.set(cacheKey, stylePromise);
         const styled = await stylePromise;
         if (!cancelled) {
@@ -1990,6 +2051,16 @@ function MapView({
       setIsInteracting(true);
     });
 
+    const cancelCenterThenZoom = () => {
+      if (animationFrameRef.current) {
+        cancelAnimationFrame(animationFrameRef.current);
+        animationFrameRef.current = null;
+      }
+    };
+
+    map.on("dragstart", cancelCenterThenZoom);
+    map.on("wheel", cancelCenterThenZoom);
+
     const recordCamera = () => {
       const center = map.getCenter();
       const padding = map.getPadding && map.getPadding();
@@ -2008,6 +2079,7 @@ function MapView({
     });
 
     map.on("zoomstart", () => {
+      cancelCenterThenZoom();
       isMapMovingRef.current = true;
       setIsInteracting(true);
     });
@@ -2052,8 +2124,15 @@ function MapView({
     if (currentStyleKeyRef.current === targetKey) return;
 
     setMapLoaded(false);
+    loadedIconsRef.current.clear();
+    loadingIconsRef.current.clear();
 
-    const handleStyleData = () => {
+    const handleStyleLoad = () => {
+      try {
+        map.setProjection?.({ type: projectionNameRef.current, name: projectionNameRef.current });
+      } catch (err) {
+        if (import.meta.env.DEV) console.debug("[MapView] projection reapply skipped", err);
+      }
       installCustomLayers(map).then(() => {
         currentStyleKeyRef.current = targetKey;
         setMapLoaded(true);
@@ -2061,14 +2140,42 @@ function MapView({
       });
     };
 
-    map.once("styledata", handleStyleData);
+    map.once("style.load", handleStyleLoad);
     const nextStyle = JSON.parse(JSON.stringify(resolvedStyle));
     map.setStyle(nextStyle, { diff: false });
 
     return () => {
-      map.off("styledata", handleStyleData);
+      map.off("style.load", handleStyleLoad);
     };
   }, [installCustomLayers, resolvedStyle, resolvedStyleKey, styleUrlMemo, themeMode]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded || typeof map.setProjection !== "function") return undefined;
+    const target = projectionName;
+    const current = map.getProjection?.();
+    const currentType = typeof current === "string" ? current : current?.type || current?.name;
+    if (currentType === target) return undefined;
+
+    const apply = () => {
+      try {
+        map.setProjection({ type: target, name: target });
+        scheduleLayoutRef.current?.();
+      } catch (err) {
+        console.error("[MapView] setProjection failed", err);
+      }
+    };
+
+    if (!map.isStyleLoaded || map.isStyleLoaded()) {
+      apply();
+      return undefined;
+    }
+
+    map.once("style.load", apply);
+    return () => {
+      map.off("style.load", apply);
+    };
+  }, [mapLoaded, projectionName]);
 
   useEffect(
     () => () => {
@@ -2079,6 +2186,10 @@ function MapView({
       if (cameraEaseFrameRef.current) {
         cancelAnimationFrame(cameraEaseFrameRef.current);
         cameraEaseFrameRef.current = null;
+      }
+      if (rafLayoutIdRef.current) {
+        cancelAnimationFrame(rafLayoutIdRef.current);
+        rafLayoutIdRef.current = null;
       }
       if (mapRef.current) {
         mapRef.current.remove();
@@ -2111,7 +2222,7 @@ function MapView({
 
   useEffect(() => {
     const map = mapRef.current;
-    if (!map) return;
+    if (!map || !mapLoaded) return undefined;
     const handleMove = () => scheduleLayout();
     const handleZoom = () => scheduleLayout();
     map.on("move", handleMove);
@@ -2120,100 +2231,139 @@ function MapView({
       map.off("move", handleMove);
       map.off("zoom", handleZoom);
     };
-  }, [scheduleLayout]);
+  }, [mapLoaded, scheduleLayout]);
 
   useEffect(() => {
-    // Forward multi-touch gestures from pin overlay buttons to the map canvas so pinch-zoom works on clusters.
+    // Forward multi-touch gestures and wheel zoom from pin overlay buttons to the map canvas.
     const overlayEl = overlayRef.current;
     const map = mapRef.current;
     const canvas = map?.getCanvas?.();
     const activeTouchIds = activeTouchIdsRef.current;
     const cachedTouchEvents = cachedTouchEventsRef.current;
     if (!overlayEl || !map || !canvas) return undefined;
-    if (typeof PointerEvent === "undefined") return undefined;
 
-    const forwardPointerEvent = (sourceEvent, typeOverride) => {
-      const eventType = typeOverride || sourceEvent.type;
-      const clone = new PointerEvent(eventType, {
+    const listenerOptions = { passive: false };
+    const usePointerEvents = typeof PointerEvent !== "undefined";
+
+    const handleWheel = (event) => {
+      if (!canvas) return;
+      event.preventDefault();
+      const wheel = new WheelEvent("wheel", {
+        deltaX: event.deltaX,
+        deltaY: event.deltaY,
+        deltaZ: event.deltaZ,
+        deltaMode: event.deltaMode,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        screenX: event.screenX,
+        screenY: event.screenY,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
+        metaKey: event.metaKey,
         bubbles: true,
         cancelable: true,
         composed: true,
-        pointerId: sourceEvent.pointerId,
-        pointerType: sourceEvent.pointerType,
-        clientX: sourceEvent.clientX,
-        clientY: sourceEvent.clientY,
-        screenX: sourceEvent.screenX,
-        screenY: sourceEvent.screenY,
-        buttons: sourceEvent.buttons,
-        ctrlKey: sourceEvent.ctrlKey,
-        shiftKey: sourceEvent.shiftKey,
-        altKey: sourceEvent.altKey,
-        metaKey: sourceEvent.metaKey,
-        width: sourceEvent.width,
-        height: sourceEvent.height,
-        pressure: sourceEvent.pressure,
-        tangentialPressure: sourceEvent.tangentialPressure || 0,
-        tiltX: sourceEvent.tiltX || 0,
-        tiltY: sourceEvent.tiltY || 0,
-        twist: sourceEvent.twist || 0,
-        isPrimary: sourceEvent.isPrimary,
       });
-      canvas.dispatchEvent(clone);
+      canvas.dispatchEvent(wheel);
     };
 
-    const handlePointerDown = (event) => {
-      if (event.pointerType !== "touch") return;
+    overlayEl.addEventListener("wheel", handleWheel, listenerOptions);
 
-      // Safety reset: if activeTouchIds is empty, guarantee forwardingMultiTouch is reset
-      if (activeTouchIdsRef.current.size === 0) {
-        forwardingMultiTouchRef.current = false;
-        cachedTouchEventsRef.current.clear();
-      }
+    if (usePointerEvents) {
+      const forwardPointerEvent = (sourceEvent, typeOverride) => {
+        const eventType = typeOverride || sourceEvent.type;
+        const clone = new PointerEvent(eventType, {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          pointerId: sourceEvent.pointerId,
+          pointerType: sourceEvent.pointerType,
+          clientX: sourceEvent.clientX,
+          clientY: sourceEvent.clientY,
+          screenX: sourceEvent.screenX,
+          screenY: sourceEvent.screenY,
+          buttons: sourceEvent.buttons,
+          ctrlKey: sourceEvent.ctrlKey,
+          shiftKey: sourceEvent.shiftKey,
+          altKey: sourceEvent.altKey,
+          metaKey: sourceEvent.metaKey,
+          width: sourceEvent.width,
+          height: sourceEvent.height,
+          pressure: sourceEvent.pressure,
+          tangentialPressure: sourceEvent.tangentialPressure || 0,
+          tiltX: sourceEvent.tiltX || 0,
+          tiltY: sourceEvent.tiltY || 0,
+          twist: sourceEvent.twist || 0,
+          isPrimary: sourceEvent.isPrimary,
+        });
+        canvas.dispatchEvent(clone);
+      };
 
-      activeTouchIdsRef.current.add(event.pointerId);
-      cachedTouchEventsRef.current.set(event.pointerId, event);
-      if (forwardingMultiTouchRef.current || activeTouchIdsRef.current.size >= 2) {
-        forwardingMultiTouchRef.current = true;
-        event.preventDefault();
-        if (activeTouchIdsRef.current.size === 2 && cachedTouchEventsRef.current.size >= 2) {
-          cachedTouchEventsRef.current.forEach((cachedEvent) => {
-            forwardPointerEvent(cachedEvent, "pointerdown");
-          });
-        } else {
-          forwardPointerEvent(event, "pointerdown");
+      const handlePointerDown = (event) => {
+        if (event.pointerType !== "touch") return;
+
+        if (activeTouchIds.size === 0) {
+          forwardingMultiTouchRef.current = false;
+          cachedTouchEvents.clear();
         }
-      }
-    };
 
-    const handlePointerMove = (event) => {
-      if (event.pointerType !== "touch") return;
-      if (!forwardingMultiTouchRef.current) return;
-      cachedTouchEventsRef.current.set(event.pointerId, event);
-      event.preventDefault();
-      forwardPointerEvent(event, "pointermove");
-    };
+        activeTouchIds.add(event.pointerId);
+        cachedTouchEvents.set(event.pointerId, event);
+        if (forwardingMultiTouchRef.current || activeTouchIds.size >= 2) {
+          forwardingMultiTouchRef.current = true;
+          event.preventDefault();
+          if (activeTouchIds.size === 2 && cachedTouchEvents.size >= 2) {
+            cachedTouchEvents.forEach((cachedEvent) => {
+              forwardPointerEvent(cachedEvent, "pointerdown");
+            });
+          } else {
+            forwardPointerEvent(event, "pointerdown");
+          }
+        }
+      };
 
-    const handlePointerEnd = (event) => {
-      if (event.pointerType !== "touch") return;
-      if (forwardingMultiTouchRef.current) {
+      const handlePointerMove = (event) => {
+        if (event.pointerType !== "touch") return;
+        if (!forwardingMultiTouchRef.current) return;
+        cachedTouchEvents.set(event.pointerId, event);
         event.preventDefault();
-        forwardPointerEvent(event, event.type);
-      }
-      activeTouchIdsRef.current.delete(event.pointerId);
-      cachedTouchEventsRef.current.delete(event.pointerId);
-      if (activeTouchIdsRef.current.size < 2) {
+        forwardPointerEvent(event, "pointermove");
+      };
+
+      const handlePointerEnd = (event) => {
+        if (event.pointerType !== "touch") return;
+        if (forwardingMultiTouchRef.current) {
+          event.preventDefault();
+          forwardPointerEvent(event, event.type);
+        }
+        activeTouchIds.delete(event.pointerId);
+        cachedTouchEvents.delete(event.pointerId);
+        if (activeTouchIds.size < 2) {
+          forwardingMultiTouchRef.current = false;
+        }
+      };
+
+      overlayEl.addEventListener("pointerdown", handlePointerDown, listenerOptions);
+      overlayEl.addEventListener("pointermove", handlePointerMove, listenerOptions);
+      overlayEl.addEventListener("pointerup", handlePointerEnd, listenerOptions);
+      overlayEl.addEventListener("pointercancel", handlePointerEnd, listenerOptions);
+      window.addEventListener("pointerup", handlePointerEnd, listenerOptions);
+      window.addEventListener("pointercancel", handlePointerEnd, listenerOptions);
+
+      return () => {
+        overlayEl.removeEventListener("wheel", handleWheel, listenerOptions);
+        overlayEl.removeEventListener("pointerdown", handlePointerDown, listenerOptions);
+        overlayEl.removeEventListener("pointermove", handlePointerMove, listenerOptions);
+        overlayEl.removeEventListener("pointerup", handlePointerEnd, listenerOptions);
+        overlayEl.removeEventListener("pointercancel", handlePointerEnd, listenerOptions);
+        window.removeEventListener("pointerup", handlePointerEnd, listenerOptions);
+        window.removeEventListener("pointercancel", handlePointerEnd, listenerOptions);
         forwardingMultiTouchRef.current = false;
-      }
-    };
-
-    const listenerOptions = { passive: false };
-    overlayEl.addEventListener("pointerdown", handlePointerDown, listenerOptions);
-    overlayEl.addEventListener("pointermove", handlePointerMove, listenerOptions);
-    overlayEl.addEventListener("pointerup", handlePointerEnd, listenerOptions);
-    overlayEl.addEventListener("pointercancel", handlePointerEnd, listenerOptions);
-
-    window.addEventListener("pointerup", handlePointerEnd, listenerOptions);
-    window.addEventListener("pointercancel", handlePointerEnd, listenerOptions);
+        activeTouchIds.clear();
+        cachedTouchEvents.clear();
+      };
+    }
 
     const cloneTouches = (touchList) => {
       if (!touchList || typeof Touch === "undefined") return [];
@@ -2240,7 +2390,7 @@ function MapView({
       if (typeof TouchEvent === "undefined") return;
       const touches = cloneTouches(sourceEvent.touches);
       const changedTouches = cloneTouches(sourceEvent.changedTouches);
-      const eventInit = {
+      const cloned = new TouchEvent(type, {
         touches,
         targetTouches: touches,
         changedTouches,
@@ -2251,8 +2401,7 @@ function MapView({
         bubbles: true,
         cancelable: true,
         composed: true,
-      };
-      const cloned = new TouchEvent(type, eventInit);
+      });
       canvas.dispatchEvent(cloned);
     };
 
@@ -2281,54 +2430,21 @@ function MapView({
       }
     };
 
-    const handleWheel = (event) => {
-      if (!canvas) return;
-      event.preventDefault();
-      const wheel = new WheelEvent("wheel", {
-        deltaX: event.deltaX,
-        deltaY: event.deltaY,
-        deltaZ: event.deltaZ,
-        deltaMode: event.deltaMode,
-        clientX: event.clientX,
-        clientY: event.clientY,
-        screenX: event.screenX,
-        screenY: event.screenY,
-        ctrlKey: event.ctrlKey,
-        altKey: event.altKey,
-        shiftKey: event.shiftKey,
-        metaKey: event.metaKey,
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-      });
-      canvas.dispatchEvent(wheel);
-    };
-
     overlayEl.addEventListener("touchstart", handleTouchStart, listenerOptions);
     overlayEl.addEventListener("touchmove", handleTouchMove, listenerOptions);
     overlayEl.addEventListener("touchend", handleTouchEnd, listenerOptions);
     overlayEl.addEventListener("touchcancel", handleTouchEnd, listenerOptions);
-    overlayEl.addEventListener("wheel", handleWheel, listenerOptions);
-
     window.addEventListener("touchend", handleTouchEnd, listenerOptions);
     window.addEventListener("touchcancel", handleTouchEnd, listenerOptions);
 
     return () => {
-      overlayEl.removeEventListener("pointerdown", handlePointerDown, listenerOptions);
-      overlayEl.removeEventListener("pointermove", handlePointerMove, listenerOptions);
-      overlayEl.removeEventListener("pointerup", handlePointerEnd, listenerOptions);
-      overlayEl.removeEventListener("pointercancel", handlePointerEnd, listenerOptions);
+      overlayEl.removeEventListener("wheel", handleWheel, listenerOptions);
       overlayEl.removeEventListener("touchstart", handleTouchStart, listenerOptions);
       overlayEl.removeEventListener("touchmove", handleTouchMove, listenerOptions);
       overlayEl.removeEventListener("touchend", handleTouchEnd, listenerOptions);
       overlayEl.removeEventListener("touchcancel", handleTouchEnd, listenerOptions);
-      overlayEl.removeEventListener("wheel", handleWheel, listenerOptions);
-
-      window.removeEventListener("pointerup", handlePointerEnd, listenerOptions);
-      window.removeEventListener("pointercancel", handlePointerEnd, listenerOptions);
       window.removeEventListener("touchend", handleTouchEnd, listenerOptions);
       window.removeEventListener("touchcancel", handleTouchEnd, listenerOptions);
-
       forwardingMultiTouchRef.current = false;
       activeTouchIds.clear();
       cachedTouchEvents.clear();
@@ -2592,8 +2708,16 @@ function MapView({
       if (!map) return;
 
       if (node.category === "pending") {
-        if (node.pin && onPinSelectRef.current) {
-          onPinSelectRef.current(node.pin);
+        const destination =
+          typeof node.pin?.lng === "number" && typeof node.pin?.lat === "number"
+            ? [node.pin.lng, node.pin.lat]
+            : null;
+        if (destination) {
+          const targetZoom = Math.min(
+            map.getMaxZoom() || 20,
+            Math.max(map.getZoom(), CITY_OVERVIEW_ZOOM)
+          );
+          centerThenZoom(map, destination, targetZoom, animationFrameRef);
         }
         return;
       }
@@ -2609,47 +2733,11 @@ function MapView({
         return;
       }
 
-      if (node.pin) {
-        if (onPinSelectRef.current) {
-          onPinSelectRef.current(node.pin);
-        }
-        return;
-      }
-
-      if (node.clusterSize > 3 && node.focusCenter) {
-        const { focusCenter, targetZoom } = computeClusterZoomTarget(map, node);
-        centerThenZoom(
-          map,
-          [focusCenter.lng, focusCenter.lat],
-          targetZoom,
-          animationFrameRef
-        );
-        return;
-      }
-
-      const destination = node.pin
-        ? [Number(node.pin.lng), Number(node.pin.lat)]
-        : node.center
-          ? [Number(node.center.lng), Number(node.center.lat)]
-          : null;
-
-      const padding = computePadding();
-      const currentZoom = map.getZoom();
-      const targetZoomForClick = Math.min(map.getMaxZoom() || 20, CITY_OVERVIEW_ZOOM);
-
-      if (destination) {
-        const normalizedPadding = padding ? normalizePadding(padding) : null;
-        requestCameraEase({
-          center: destination,
-          zoom: targetZoomForClick,
-          padding: normalizedPadding || undefined,
-          duration: smoothDuration(currentZoom, targetZoomForClick),
-          easing: easeInOut,
-          force: true,
-        });
+      if (node.pin && onPinSelectRef.current) {
+        onPinSelectRef.current(node.pin);
       }
     },
-    [computePadding, panelPlacement, requestCameraEase]
+    [computeClusterZoomTarget]
   );
 
   if (!styleUrlMemo) {
@@ -2677,9 +2765,7 @@ function MapView({
       )}
       <div ref={mapContainerRef} className="map-container" />
       <div className="pin-overlay" ref={overlayRef}>
-        {(visualNodes.length
-          ? visualNodes
-          : lastGoodCacheRef.current.get(dataSignatureRef.current)?.nodes || [])
+        {visualNodes
           .map((node) =>
             selectedPinId !== null && selectedPinId !== undefined && node.pin?.id === selectedPinId
               ? { ...node, isSelected: true }
@@ -2721,7 +2807,14 @@ function MapView({
               className={className}
               style={style}
               onClick={(event) => handleNodeClick(event, node)}
-              aria-label={node.isPlus ? `${node.clusterSize} pins` : node.labelText || "Map pin"}
+              title={node.category === "pending" ? "Pending moderation review" : undefined}
+              aria-label={
+                node.isPlus
+                  ? `${node.clusterSize} pins`
+                  : node.category === "pending"
+                    ? "Pending pin awaiting moderation"
+                    : node.labelText || "Map pin"
+              }
             >
               <span className="pin-circle">
                 <span className="pin-emoji" aria-hidden>
@@ -2732,9 +2825,7 @@ function MapView({
           );
         })}
 
-        {(labelNodes.length
-          ? labelNodes
-          : lastGoodCacheRef.current.get(dataSignatureRef.current)?.labels || []).map((label) => {
+        {labelNodes.map((label) => {
           const now = typeof performance !== "undefined" ? performance.now() : Date.now();
           const shouldAnimate = !isInteracting && now < dataAnimationUntilRef.current;
           const transitionSpeed = shouldAnimate ? Math.round(ANIMATION_TIMING.label * 1.1) : 0;

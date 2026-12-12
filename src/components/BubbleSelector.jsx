@@ -52,10 +52,13 @@ export function BubbleSelector({
     const base = Array.isArray(options) ? [...options] : [];
     if (!prioritizeSelected) return base;
 
+    const indexMap = new Map(base.map((item, idx) => [item, idx]));
     return base.sort((a, b) => {
       const aSelected = selectedValues.has(a);
       const bSelected = selectedValues.has(b);
-      if (aSelected === bSelected) return a.localeCompare(b);
+      if (aSelected === bSelected) {
+        return (indexMap.get(a) ?? 0) - (indexMap.get(b) ?? 0);
+      }
       return aSelected ? -1 : 1;
     });
   }, [options, prioritizeSelected, selectedValues]);
@@ -139,8 +142,14 @@ export function BubbleSelector({
             placeholder="Add interest"
             value={customInput}
             onChange={(e) => setCustomInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                handleAddCustom(e);
+              }
+            }}
           />
-          <Chip className="add" onClick={handleAddCustom}>
+          <Chip className="add" aria-label="Add custom interest" onClick={handleAddCustom}>
             +
           </Chip>
         </div>

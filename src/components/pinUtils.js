@@ -54,18 +54,40 @@ export const getGenderList = (genders, fallbackGender) => {
 };
 
 const stripAt = (value) => value.replace(/^@/, "");
-const ensureProtocol = (value) =>
-  /^(https?:)?\/\//i.test(value) ? value : `https://${value}`;
+const ensureProtocol = (value) => {
+  const trimmed = (value || "").toString().trim();
+  if (!trimmed || trimmed.startsWith("//")) return "";
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    return /^https?:\/\//i.test(trimmed) ? trimmed : "";
+  }
+  return `https://${trimmed}`;
+};
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const isValidUrl = (value) => {
   const withProtocol = ensureProtocol(value);
+  if (!withProtocol) {
+    return { valid: false, normalized: null };
+  }
   try {
-    new URL(withProtocol);
-    return { valid: true, normalized: withProtocol };
+    const parsed = new URL(withProtocol);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { valid: false, normalized: null };
+    }
+    return { valid: true, normalized: parsed.href };
   } catch {
-    return { valid: false, normalized: value };
+    return { valid: false, normalized: null };
+  }
+};
+
+const hasAllowedHostname = (urlStr, allowedHosts) => {
+  if (!urlStr) return false;
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    return allowedHosts.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+  } catch {
+    return false;
   }
 };
 
@@ -90,16 +112,25 @@ const normalizeRedditHandle = (value) => value.replace(/^\/?u\//i, "u/").replace
 
 const extractTelegramHandle = (value) => {
   const trimmed = value.trim();
-  const fromUrl = trimmed.match(/(?:t\.me|telegram\.me|telegram\.dog)\/@?([^/?#]+)/i);
-  if (fromUrl?.[1]) return fromUrl[1];
+  const { valid, normalized } = isValidUrl(trimmed);
+  if (valid && hasAllowedHostname(normalized, ["t.me", "telegram.me", "telegram.dog"])) {
+    const pathSegment = new URL(normalized).pathname.split("/").filter(Boolean)[0] || "";
+    const cleaned = stripAt(pathSegment);
+    if (/^[A-Za-z0-9_]{5,32}$/.test(cleaned)) return cleaned;
+  }
   const handle = stripAt(trimmed);
   return /^[A-Za-z0-9_]{5,32}$/.test(handle) ? handle : "";
 };
 
 const extractBlueskyHandle = (value) => {
   const trimmed = value.trim();
-  const fromUrl = trimmed.match(/bsky\.app\/profile\/([^/?#]+)/i);
-  if (fromUrl?.[1]) return fromUrl[1].toLowerCase();
+  const { valid, normalized } = isValidUrl(trimmed);
+  if (valid && hasAllowedHostname(normalized, ["bsky.app"])) {
+    const parts = new URL(normalized).pathname.split("/").filter(Boolean);
+    if (parts[0]?.toLowerCase() === "profile" && parts[1]) {
+      return parts[1].toLowerCase();
+    }
+  }
   const handle = stripAt(trimmed);
   if (/^did:plc:[a-z0-9]{10,}$/i.test(handle)) return handle.toLowerCase();
   if (/^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/i.test(handle)) return handle.toLowerCase();
@@ -108,8 +139,12 @@ const extractBlueskyHandle = (value) => {
 
 const extractReconHandle = (value) => {
   const trimmed = value.trim();
-  const fromUrl = trimmed.match(/recon\.com\/(?:en\/)?([^/?#]+)/i);
-  if (fromUrl?.[1]) return fromUrl[1];
+  const { valid, normalized } = isValidUrl(trimmed);
+  if (valid && hasAllowedHostname(normalized, ["recon.com"])) {
+    const parts = new URL(normalized).pathname.split("/").filter(Boolean);
+    const candidate = parts[0]?.toLowerCase() === "en" ? parts[1] : parts[0];
+    if (candidate && /^[A-Za-z0-9._-]{2,32}$/i.test(candidate)) return candidate;
+  }
   const handle = stripAt(trimmed).replace(/^recon\.com\/?/i, "");
   return /^[A-Za-z0-9._-]{2,32}$/i.test(handle) ? handle : "";
 };
@@ -191,7 +226,7 @@ export const validateContactValue = (channel, rawValue) => {
     }
     case "Youtube": {
       const { valid, normalized } = isValidUrl(value);
-      if (!valid || !/youtube\.com|youtu\.be/i.test(normalized)) {
+      if (!valid || !hasAllowedHostname(normalized, ["youtube.com", "youtu.be"])) {
         return { valid: false, message: "Enter a full YouTube channel link." };
       }
       return { valid: true, normalizedValue: normalized };
@@ -220,19 +255,19 @@ export const validateContactValue = (channel, rawValue) => {
         return { valid: true, normalizedValue: handle };
       }
       const { valid, normalized } = isValidUrl(value);
-      if (valid && /recon\.com/i.test(normalized)) {
+      if (valid && hasAllowedHostname(normalized, ["recon.com"])) {
         return { valid: true, normalizedValue: normalized };
       }
       return { valid: false, message: "Enter your Recon username." };
     }
     case "Signal": {
+      const { valid, normalized } = isValidUrl(value);
+      if (valid && hasAllowedHostname(normalized, ["signal.me", "signal.org"])) {
+        return { valid: true, normalizedValue: normalized };
+      }
       const normalizedPhone = normalizePhoneNumber(value);
       if (normalizedPhone) {
         return { valid: true, normalizedValue: normalizedPhone };
-      }
-      const { valid, normalized } = isValidUrl(value);
-      if (valid && /signal\.me|signal\.org/i.test(normalized)) {
-        return { valid: true, normalizedValue: normalized };
       }
       return { valid: false, message: "Enter a Signal phone number or signal.me link." };
     }
@@ -242,19 +277,19 @@ export const validateContactValue = (channel, rawValue) => {
         return { valid: true, normalizedValue: handle };
       }
       const { valid, normalized } = isValidUrl(value);
-      if (valid && /t\.me|telegram\.me|telegram\.dog/i.test(normalized)) {
+      if (valid && hasAllowedHostname(normalized, ["t.me", "telegram.me", "telegram.dog"])) {
         return { valid: true, normalizedValue: normalized };
       }
       return { valid: false, message: "Enter a Telegram username like @name or t.me/name." };
     }
     case "WhatsApp": {
+      const { valid, normalized } = isValidUrl(value);
+      if (valid && hasAllowedHostname(normalized, ["wa.me", "whatsapp.com"])) {
+        return { valid: true, normalizedValue: normalized };
+      }
       const normalizedPhone = normalizePhoneNumber(value);
       if (normalizedPhone) {
         return { valid: true, normalizedValue: normalizedPhone };
-      }
-      const { valid, normalized } = isValidUrl(value);
-      if (valid && /wa\.me|whatsapp\.com/i.test(normalized)) {
-        return { valid: true, normalizedValue: normalized };
       }
       return { valid: false, message: "Enter a WhatsApp phone number or wa.me link." };
     }
@@ -264,7 +299,7 @@ export const validateContactValue = (channel, rawValue) => {
         return { valid: true, normalizedValue: handle };
       }
       const { valid, normalized } = isValidUrl(value);
-      if (valid && /bsky\.app/i.test(normalized)) {
+      if (valid && hasAllowedHostname(normalized, ["bsky.app"])) {
         return { valid: true, normalizedValue: normalized };
       }
       return { valid: false, message: "Enter a Bluesky handle like name.bsky.social or a profile link." };
@@ -280,49 +315,57 @@ export const validateContactValue = (channel, rawValue) => {
 
 export const buildContactLink = (channel, rawValue) => {
   if (typeof rawValue !== "string") return null;
+  if (typeof channel === "string" && channel.startsWith("__")) return null;
 
   const value = rawValue.trim();
   if (!value) return null;
 
   switch (channel) {
     case "Email":
-      return { label: channel, href: `mailto:${value}`, displayText: value };
+      return EMAIL_REGEX.test(value)
+        ? { label: channel, href: `mailto:${value}`, displayText: value }
+        : { label: channel, displayText: value };
     case "Instagram": {
       const handle = stripAt(value);
+      const href = `https://instagram.com/${encodeURIComponent(handle)}`;
       return {
         label: channel,
-        href: `https://instagram.com/${handle}`,
+        href,
         displayText: `https://instagram.com/${handle}`,
       };
     }
     case "Snapchat": {
       const handle = stripAt(value);
+      const href = `https://www.snapchat.com/add/${encodeURIComponent(handle)}`;
       return {
         label: channel,
-        href: `https://www.snapchat.com/add/${handle}`,
+        href,
         displayText: `https://www.snapchat.com/add/${handle}`,
       };
     }
     case "X/Twitter": {
       const handle = stripAt(value);
+      const href = `https://twitter.com/${encodeURIComponent(handle)}`;
       return {
         label: channel,
-        href: `https://twitter.com/${handle}`,
+        href,
         displayText: `https://twitter.com/${handle}`,
       };
     }
     case "Reddit": {
       const handle = normalizeRedditHandle(value);
+      const href = `https://reddit.com/u/${encodeURIComponent(handle)}`;
       return {
         label: channel,
-        href: `https://reddit.com/u/${handle}`,
+        href,
         displayText: `https://reddit.com/u/${handle}`,
       };
     }
     case "Discord":
       return { label: channel, displayText: `Discord: ${value}` };
     case "Tumblr": {
-      const handle = stripAt(value).replace(/\.tumblr\.com$/i, "");
+      const handle = stripAt(value).replace(/\.tumblr\.com$/i, "").replace(/[^A-Za-z0-9-]/g, "");
+      if (!handle) return { label: channel, displayText: value };
       return {
         label: channel,
         href: `https://${handle}.tumblr.com`,
@@ -330,20 +373,23 @@ export const buildContactLink = (channel, rawValue) => {
       };
     }
     case "Youtube": {
-      const { normalized } = isValidUrl(value);
-      const href = normalized || ensureProtocol(value);
-      return { label: channel, href, displayText: href };
+      const { valid, normalized } = isValidUrl(value);
+      if (!valid || !hasAllowedHostname(normalized, ["youtube.com", "youtu.be"])) {
+        return { label: channel, displayText: value };
+      }
+      return { label: channel, href: normalized, displayText: normalized };
     }
     case "Website": {
-      const { normalized } = isValidUrl(value);
-      const href = normalized || ensureProtocol(value);
-      return { label: channel, href, displayText: href };
+      const { valid, normalized } = isValidUrl(value);
+      if (!valid) return { label: channel, displayText: value };
+      return { label: channel, href: normalized, displayText: normalized };
     }
     case "OnlyFans": {
       const handle = stripAt(value);
+      const href = `https://onlyfans.com/${encodeURIComponent(handle)}`;
       return {
         label: channel,
-        href: `https://onlyfans.com/${handle}`,
+        href,
         displayText: `https://onlyfans.com/${handle}`,
       };
     }
@@ -352,44 +398,41 @@ export const buildContactLink = (channel, rawValue) => {
     case "recon.com": {
       const handle = extractReconHandle(value);
       if (handle) {
-        const href = `https://recon.com/${handle}`;
-        return { label: "Recon", href, displayText: href };
+        const href = `https://recon.com/${encodeURIComponent(handle)}`;
+        return { label: "Recon", href, displayText: `https://recon.com/${handle}` };
       }
       const { valid, normalized } = isValidUrl(value);
-      if (valid && /recon\.com/i.test(normalized)) {
+      if (valid && hasAllowedHostname(normalized, ["recon.com"])) {
         return { label: "Recon", href: normalized, displayText: normalized };
       }
       return { label: "Recon", displayText: value };
     }
     case "Signal": {
-      if (/signal\.me|signal\.org/i.test(value)) {
-        const { normalized } = isValidUrl(value);
-        const href = normalized || ensureProtocol(value);
-        return { label: channel, href, displayText: href };
+      const { valid, normalized } = isValidUrl(value);
+      if (valid && hasAllowedHostname(normalized, ["signal.me", "signal.org"])) {
+        return { label: channel, href: normalized, displayText: normalized };
       }
       const normalizedPhone = normalizePhoneNumber(value);
       if (!normalizedPhone) return { label: channel, displayText: value };
-      const href = `https://signal.me/#p/${normalizedPhone}`;
-      return { label: channel, href, displayText: href };
+      const href = `https://signal.me/#p/${encodeURIComponent(normalizedPhone)}`;
+      return { label: channel, href, displayText: `https://signal.me/#p/${normalizedPhone}` };
     }
     case "Telegram": {
       const handle = extractTelegramHandle(value);
       if (handle) {
-        const href = `https://t.me/${handle}`;
-        return { label: channel, href, displayText: href };
+        const href = `https://t.me/${encodeURIComponent(handle)}`;
+        return { label: channel, href, displayText: `https://t.me/${handle}` };
       }
       const { valid, normalized } = isValidUrl(value);
-      if (valid) {
-        const href = normalized || ensureProtocol(value);
-        return { label: channel, href, displayText: href };
+      if (valid && hasAllowedHostname(normalized, ["t.me", "telegram.me", "telegram.dog"])) {
+        return { label: channel, href: normalized, displayText: normalized };
       }
       return { label: channel, displayText: value };
     }
     case "WhatsApp": {
-      if (/wa\.me|whatsapp\.com/i.test(value)) {
-        const { normalized } = isValidUrl(value);
-        const href = normalized || ensureProtocol(value);
-        return { label: channel, href, displayText: href };
+      const { valid, normalized } = isValidUrl(value);
+      if (valid && hasAllowedHostname(normalized, ["wa.me", "whatsapp.com"])) {
+        return { label: channel, href: normalized, displayText: normalized };
       }
       const normalizedPhone = normalizePhoneNumber(value);
       if (!normalizedPhone) return { label: channel, displayText: value };
@@ -399,20 +442,66 @@ export const buildContactLink = (channel, rawValue) => {
     }
     case "Bluesky": {
       const { valid, normalized } = isValidUrl(value);
-      if (valid && /bsky\.app/i.test(normalized)) {
+      if (valid && hasAllowedHostname(normalized, ["bsky.app"])) {
         return { label: channel, href: normalized, displayText: normalized };
       }
       const handle = extractBlueskyHandle(value);
       if (!handle) return { label: channel, displayText: value };
-      const href = `https://bsky.app/profile/${handle}`;
-      return { label: channel, href, displayText: href };
+      const href = `https://bsky.app/profile/${encodeURIComponent(handle)}`;
+      return { label: channel, href, displayText: `https://bsky.app/profile/${handle}` };
     }
     default: {
-      const { normalized } = isValidUrl(value);
-      const href = normalized || ensureProtocol(value);
-      return { label: channel, href, displayText: href };
+      const { valid, normalized } = isValidUrl(value);
+      if (!valid) return { label: channel, displayText: value };
+      return { label: channel, href: normalized, displayText: normalized };
     }
   }
+};
+
+export const reverseGeocode = async (lat, lng, signal) => {
+  const response = await fetch(
+    `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}&zoom=10&addressdetails=1`,
+    {
+      signal,
+      headers: {
+        "Accept-Language": "en",
+      },
+    }
+  );
+  if (!response.ok) return null;
+  const data = await response.json();
+  const city =
+    data?.address?.city ||
+    data?.address?.town ||
+    data?.address?.village ||
+    data?.address?.hamlet ||
+    data?.address?.county ||
+    "";
+  const countryCandidate = data?.address?.country || "";
+  const countryCode = data?.address?.country_code
+    ? data.address.country_code.toUpperCase()
+    : "";
+
+  const regionIso =
+    data?.address?.state_code ||
+    data?.address?.["ISO3166-2-lvl4"] ||
+    data?.address?.["ISO3166-2-lvl6"] ||
+    "";
+  const regionName =
+    data?.address?.state ||
+    data?.address?.region ||
+    data?.address?.province ||
+    data?.address?.county ||
+    "";
+  const regionAbbr = regionIso ? regionIso.split("-").pop() : "";
+  const stateProvince = regionAbbr || regionName;
+
+  return {
+    city,
+    stateProvince,
+    country: countryCode || countryCandidate,
+    countryCode,
+  };
 };
 
 const getSecureRandom = () => {

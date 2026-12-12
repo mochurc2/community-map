@@ -99,7 +99,7 @@ function AppContent({ hasTurnstileSession = false }) {
   } = filtersHook;
 
   // Pins hook needs filters and isInterestApproved
-  const pinsHook = usePins(filters, isInterestApproved);
+  const pinsHook = usePins(filters, isInterestApproved, hasTurnstileSession);
   const {
     filteredPins,
     pendingPins,
@@ -345,8 +345,7 @@ function AppContent({ hasTurnstileSession = false }) {
   const navigatePin = useCallback(
     (direction) => {
       if (!approvedPinsOrdered.length) return;
-      const currentId = visibleSelectedPin?.id;
-      let currentIndex = approvedPinsOrdered.findIndex((pin) => pin.id === currentId);
+      let currentIndex = approvedPinsOrdered.findIndex((pin) => pin.id === visibleSelectedPinId);
       if (currentIndex === -1) {
         currentIndex = 0;
       }

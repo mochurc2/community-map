@@ -1,8 +1,8 @@
 import { useState, useMemo } from 'react';
 import { normalizeLabel } from '../utils/genderUtils';
+import { MIN_AGE, MAX_AGE } from '../constants/constants';
 
-export const MIN_AGE = 18;
-export const MAX_AGE = 100;
+export { MIN_AGE, MAX_AGE };
 
 /**
  * Hook to manage filter state and handlers
@@ -47,7 +47,7 @@ export function useFilters() {
     const startPercent = ((minAge - MIN_AGE) / (MAX_AGE - MIN_AGE)) * 100;
     const endPercent = ((maxAge - MIN_AGE) / (MAX_AGE - MIN_AGE)) * 100;
     return {
-      background: `linear-gradient(to right, #e5e7eb ${startPercent}%, #2563eb ${startPercent}%, #2563eb ${endPercent}%, #e5e7eb ${endPercent}%)`,
+      background: `linear-gradient(to right, var(--color-border-light) ${startPercent}%, var(--color-primary) ${startPercent}%, var(--color-primary) ${endPercent}%, var(--color-border-light) ${endPercent}%)`,
     };
   }, [filters.ageRange]);
 

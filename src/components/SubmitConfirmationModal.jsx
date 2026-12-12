@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { X } from 'lucide-react';
 import PinInfoPanel from './PinInfoPanel';
 
@@ -19,6 +20,17 @@ export function SubmitConfirmationModal({
   onBrowseLatestPin,
   browseDisabled = false,
 }) {
+  useEffect(() => {
+    if (!open || !pin) return undefined;
+    const handleKeyDown = (e) => {
+      if (e.key === "Escape" && !submitting) {
+        onCancel();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onCancel, open, pin, submitting]);
+
   if (!open || !pin) return null;
 
   let expiryMessage = "Your pin will be deleted on the selected date.";
@@ -39,7 +51,7 @@ export function SubmitConfirmationModal({
   }
 
   return (
-    <div className="confirm-overlay" role="dialog" aria-modal="true">
+    <div className="confirm-overlay" role="dialog" aria-modal="true" aria-label="Confirm pin submission">
       <div className="confirm-backdrop" onClick={submitting ? undefined : onCancel} />
       <div className="confirm-card">
         <div className="panel-top">
@@ -49,7 +61,7 @@ export function SubmitConfirmationModal({
               <h3>{pin.nickname || "Unnamed pin"}</h3>
             </div>
           </div>
-          <button type="button" className="close-button" onClick={onCancel} disabled={submitting}>
+          <button type="button" className="close-button" aria-label="Close" onClick={onCancel} disabled={submitting}>
             <X size={22} />
           </button>
         </div>

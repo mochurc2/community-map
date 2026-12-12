@@ -1,10 +1,8 @@
 export const PIN_DIAMETER = 28;
 export const PIN_RADIUS = PIN_DIAMETER / 2;
-export const PIN_STROKE_WIDTH = 2;
 export const CLUSTER_COLLISION_PADDING = 2;
 
 export const HONEYCOMB_MAX = 50;
-export const LARGE_CLUSTER_SAMPLE = 12;
 
 export const LABEL_MAX_WIDTH = 148;
 export const LABEL_LINE_HEIGHT = 16;
@@ -21,5 +19,3 @@ export const ANIMATION_TIMING = {
   filter: 220,
   label: 160,
 };
-
-export const CLICK_TO_SPLIT_DELTA = 1.4;

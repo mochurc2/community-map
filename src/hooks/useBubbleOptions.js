@@ -38,7 +38,7 @@ export function useBubbleOptions({ enabled = true } = {}) {
   }, [enabled]);
 
   const isInterestApproved = useCallback(
-    (label) => (bubbleStatusMap.interest_tags?.[label?.toLowerCase?.() || ""] || "approved") === "approved",
+    (label) => bubbleStatusMap.interest_tags?.[label?.toLowerCase?.() || ""] === "approved",
     [bubbleStatusMap.interest_tags]
   );
 

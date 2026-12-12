@@ -1,6 +1,6 @@
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import { supabase } from '../supabaseClient';
-import { randomizeLocation, validateContactValue } from '../components/pinUtils';
+import { randomizeLocation, reverseGeocode, validateContactValue } from '../components/pinUtils';
 import { defaultExpiryDate } from '../util';
 import {
   normalizeLabel,
@@ -9,7 +9,7 @@ import {
   isTransLabel,
   sanitizeGenderSelection,
 } from '../utils/genderUtils';
-import { SKIN_TONE_GROUPS } from '../constants/constants';
+import { EMOJI_REGEX, MIN_AGE, MAX_AGE, SKIN_TONE_GROUPS } from '../constants/constants';
 
 const getBaseEmoji = (emoji) => {
   if (!emoji) return "";
@@ -18,8 +18,6 @@ const getBaseEmoji = (emoji) => {
     emoji
   );
 };
-
-const EMOJI_REGEX = /\p{Extended_Pictographic}/u;
 
 const buildInitialFormState = () => ({
   icon: "",
@@ -59,6 +57,11 @@ export function usePinForm({
   const [hasSubmitted, setHasSubmitted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [pendingSubmission, setPendingSubmission] = useState(null);
+  const geocodeAbortRef = useRef(null);
+
+  useEffect(() => () => {
+    geocodeAbortRef.current?.abort();
+  }, []);
 
   const handleChange = (e) => {
     const { name, value } = e.target;
@@ -124,52 +127,22 @@ export function usePinForm({
   };
 
   const autofillLocation = useCallback(async (lat, lng) => {
+    geocodeAbortRef.current?.abort();
+    const controller = new AbortController();
+    geocodeAbortRef.current = controller;
     try {
-      const response = await fetch(
-        `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=10&addressdetails=1`,
-        {
-          headers: {
-            "Accept-Language": "en",
-            "User-Agent": "community-map/1.0",
-          },
-        }
-      );
-      if (!response.ok) return;
-      const data = await response.json();
-      const cityCandidate =
-        data?.address?.city ||
-        data?.address?.town ||
-        data?.address?.village ||
-        data?.address?.hamlet ||
-        data?.address?.county ||
-        "";
-      const countryCandidate = data?.address?.country || "";
-      const countryCode = data?.address?.country_code
-        ? data.address.country_code.toUpperCase()
-        : "";
-
-      const regionIso =
-        data?.address?.state_code ||
-        data?.address?.["ISO3166-2-lvl4"] ||
-        data?.address?.["ISO3166-2-lvl6"] ||
-        "";
-      const regionName =
-        data?.address?.state ||
-        data?.address?.region ||
-        data?.address?.province ||
-        data?.address?.county ||
-        "";
-      const regionAbbr = regionIso ? regionIso.split("-").pop() : "";
-      const region = regionAbbr || regionName;
+      const result = await reverseGeocode(lat, lng, controller.signal);
+      if (!result || controller.signal.aborted) return;
 
       setForm((prev) => ({
         ...prev,
-        city: cityCandidate || prev.city,
-        state_province: region || prev.state_province,
-        country: countryCode || countryCandidate || prev.country,
-        country_code: countryCode || prev.country_code,
+        city: result.city || prev.city,
+        state_province: result.stateProvince || prev.state_province,
+        country: result.country || prev.country,
+        country_code: result.countryCode || prev.country_code,
       }));
     } catch (err) {
+      if (err?.name === "AbortError") return;
       console.error("Error reverse geocoding", err);
     }
   }, []);
@@ -194,6 +167,10 @@ export function usePinForm({
       setSubmitError("Add a nickname so others can recognize your pin.");
       return;
     }
+    if (trimmedNickname.length > 12) {
+      setSubmitError("Nickname must be 12 characters or fewer.");
+      return;
+    }
     if (EMOJI_REGEX.test(trimmedNickname)) {
       setSubmitError("Nicknames cannot include emoji characters.");
       return;
@@ -205,8 +182,8 @@ export function usePinForm({
       return;
     }
 
-    if (ageNumber < 18 || ageNumber > 120) {
-      setSubmitError("Enter an age between 18 and 120.");
+    if (ageNumber < MIN_AGE || ageNumber > MAX_AGE) {
+      setSubmitError(`Enter an age between ${MIN_AGE} and ${MAX_AGE}.`);
       return;
     }
 
@@ -264,7 +241,7 @@ export function usePinForm({
 
     const expiresAt = form.never_delete || !form.expires_at
       ? null
-      : new Date(`${form.expires_at}T23:59:00`);
+      : new Date(`${form.expires_at}T23:59:00Z`);
 
     const isoCountry = (form.country || form.country_code || "").trim().toUpperCase();
 
@@ -323,6 +300,11 @@ export function usePinForm({
     setSubmitMsg(null);
 
     try {
+      if (!supabase) {
+        setSubmitError("Service is not configured. Please try again later.");
+        return;
+      }
+
       const randomizedLocation = randomizeLocation(pendingSubmission.location, 500, 1500);
 
       const { error } = await supabase.from("pins").insert({
@@ -333,13 +315,7 @@ export function usePinForm({
 
       if (error) {
         console.error(error);
-        if (error.message?.includes("age")) {
-          setSubmitError(
-            "The Supabase schema is missing the 'age' column. Please run the latest SQL in supabase/schema.sql to update your database."
-          );
-        } else {
-          setSubmitError(error.message);
-        }
+        setSubmitError("Unable to submit your pin right now. Please check your details and try again.");
         return;
       }
 

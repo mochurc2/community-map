@@ -20,7 +20,7 @@
   --color-text-secondary: #374151;
   --color-text-tertiary: #4b5563;
   --color-text-muted: #6b7280;
-  --text-inverse: #0b1220;
+  --text-inverse: #ffffff;
 
   /* Colors - Borders */
   --color-border: #e5e7eb;
@@ -249,8 +249,6 @@ h6 {
 }
 
 .floating-panel h3,
-.bubble-moderation-shell h2,
-.bubble-moderation-shell h3,
 .eyebrow {
   font-size: var(--section-title-size);
   font-weight: var(--section-title-weight);
@@ -291,7 +289,7 @@ button:disabled {
 
 button.primary {
   background: var(--color-primary);
-  color: #ffffff;
+  color: var(--text-inverse);
   border-color: var(--color-primary-dark);
   box-shadow: 0 10px 30px rgba(37, 99, 235, 0.2);
 }
@@ -299,6 +297,17 @@ button.primary {
 button.primary:hover {
   background: var(--color-primary-dark);
   border-color: var(--color-primary-darker);
+}
+
+button.danger {
+  background: #b00020;
+  color: #ffffff;
+  border-color: #8a0019;
+}
+
+button.danger:hover {
+  background: #8a0019;
+  border-color: #6d0013;
 }
 
 button.ghost {
@@ -359,7 +368,8 @@ textarea {
 
 .input:focus,
 textarea:focus {
-  outline: none;
+  outline: 2px solid var(--color-primary);
+  outline-offset: 1px;
   border-color: var(--color-primary);
   box-shadow: 0 0 0 3px var(--input-focus-ring);
 }
@@ -503,9 +513,18 @@ textarea {
   background: none;
   cursor: pointer;
   pointer-events: auto;
-  outline: none;
-  will-change: transform, opacity;
   touch-action: none;
+}
+
+.pin-node:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+  border-radius: 50%;
+}
+
+.pin-node.selected,
+.pin-node.is-bouncing {
+  will-change: transform, opacity;
 }
 
 .pin-node .pin-circle {
@@ -1089,8 +1108,6 @@ textarea {
 }
 
 .helper-text {
-  color: var(--subtext-color);
-  font-size: var(--subtext-size);
   font-weight: 400;
 }
 
@@ -1217,8 +1234,23 @@ textarea {
 .bubble.selected {
   background: var(--color-primary);
   border-color: var(--color-primary-dark);
-  color: #ffffff;
+  color: var(--text-inverse);
   box-shadow: 0 8px 20px rgba(37, 99, 235, 0.22);
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2rem 0.55rem;
+  border-radius: var(--radius-full);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.pill.required {
+  background: var(--status-warning-bg);
+  color: var(--status-warning-text);
+  border: 1px solid var(--status-warning-border);
 }
 
 .bubble.ghost {
@@ -1486,13 +1518,6 @@ textarea {
   z-index: 3;
 }
 
-.eyebrow {
-  font-size: var(--section-title-size);
-  font-weight: var(--section-title-weight);
-  color: var(--color-text-primary);
-}
-
-
 .config-error {
   min-height: var(--app-viewport-height);
   background: linear-gradient(180deg, #0f172a 0%, #1e293b 100%);
@@ -1559,7 +1584,7 @@ textarea {
 .feedback-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(15, 23, 42, 0.45);
+  background: var(--overlay-scrim);
   backdrop-filter: blur(2px);
 }
 
@@ -1593,7 +1618,7 @@ textarea {
 .confirm-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(15, 23, 42, 0.55);
+  background: var(--overlay-scrim-strong);
   backdrop-filter: blur(2px);
 }
 
@@ -1662,7 +1687,7 @@ textarea {
 .gate-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(15, 23, 42, 0.6);
+  background: var(--overlay-scrim-strong);
   backdrop-filter: blur(2px);
 }
 
@@ -1736,36 +1761,6 @@ textarea {
   font-size: var(--subtext-size);
 }
 
-.gate-modal {
-  position: fixed;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 1rem;
-  z-index: 90;
-}
-
-.gate-modal-backdrop {
-  position: absolute;
-  inset: 0;
-  background: rgba(15, 23, 42, 0.55);
-  backdrop-filter: blur(2px);
-}
-
-.gate-modal-card {
-  position: relative;
-  z-index: 1;
-  width: min(540px, 100%);
-  background: var(--surface-panel);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  box-shadow: var(--panel-shadow);
-  padding: 1rem 1.15rem;
-  display: grid;
-  gap: 0.65rem;
-}
-
 .modal-header {
   display: flex;
   align-items: center;
@@ -1796,7 +1791,7 @@ textarea {
 .policy-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(15, 23, 42, 0.55);
+  background: var(--overlay-scrim-strong);
   backdrop-filter: blur(2px);
 }
 
@@ -1985,5 +1980,17 @@ textarea {
 
   .overlay-rail:has(input:focus, textarea:focus, select:focus) .floating-panel.side {
     max-height: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pin-node,
+  .pin-node .pin-circle,
+  .pin-label {
+    transition: none !important;
+  }
+
+  .pin-node.is-bouncing .pin-circle {
+    animation: none !important;
   }
 }

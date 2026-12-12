@@ -64,6 +64,7 @@ export function Chip({
     return (
       <button
         type="button"
+        aria-pressed={selected ? true : props["aria-pressed"]}
         {...commonProps}
         onClick={onClick}
         disabled={disabled}

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import PolicyModal from "./PolicyModal";
+import { useTheme } from "../context";
 import privacyPolicyContent from "../../PrivacyPolicy.md?raw";
 import termsContent from "../../ToS.md?raw";
 
@@ -9,7 +10,24 @@ const SUPABASE_FUNCTION_URL = supabaseBaseUrl ? `${supabaseBaseUrl}/functions/v1
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || "";
 const FINGERPRINT_STORAGE_KEY = "turnstile-fingerprint-id";
 
+function getOrCreateFingerprint() {
+  if (typeof window === "undefined") return "";
+  try {
+    const stored = window.localStorage.getItem(FINGERPRINT_STORAGE_KEY);
+    if (stored) return stored;
+    const generated =
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    window.localStorage.setItem(FINGERPRINT_STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    return "";
+  }
+}
+
 function EntryGate({ onComplete }) {
+  const { mode: themeMode } = useTheme();
   const [ageConfirmed, setAgeConfirmed] = useState(false);
   const [policyConfirmed, setPolicyConfirmed] = useState(false);
   const [error, setError] = useState("");
@@ -21,21 +39,6 @@ function EntryGate({ onComplete }) {
   const widgetContainerRef = useRef(null);
   const widgetIdRef = useRef(null);
   const [token, setToken] = useState("");
-  const fingerprint = useMemo(() => {
-    if (typeof window === "undefined") return "";
-    try {
-      const stored = window.localStorage.getItem(FINGERPRINT_STORAGE_KEY);
-      if (stored) return stored;
-      const generated =
-        typeof crypto !== "undefined" && crypto.randomUUID
-          ? crypto.randomUUID()
-          : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-      window.localStorage.setItem(FINGERPRINT_STORAGE_KEY, generated);
-      return generated;
-    } catch {
-      return "";
-    }
-  }, []);
 
   const missingKey = useMemo(() => !TURNSTILE_SITE_KEY, []);
 
@@ -75,7 +78,7 @@ function EntryGate({ onComplete }) {
     try {
       widgetIdRef.current = window.turnstile.render(widgetContainerRef.current, {
         sitekey: TURNSTILE_SITE_KEY,
-        theme: "light",
+        theme: themeMode === "dark" ? "dark" : "light",
         callback: (newToken) => {
           setToken(newToken);
           setError("");
@@ -89,11 +92,11 @@ function EntryGate({ onComplete }) {
 
     return () => {
       if (widgetIdRef.current && window.turnstile) {
-          window.turnstile.remove(widgetIdRef.current);
+        window.turnstile.remove(widgetIdRef.current);
       }
       widgetIdRef.current = null;
     };
-  }, [turnstileReady]);
+  }, [themeMode, turnstileReady]);
 
   const handleSubmit = async (event) => {
     event.preventDefault();
@@ -118,12 +121,7 @@ function EntryGate({ onComplete }) {
     setError("");
 
     try {
-      console.info("[EntryGate] calling verify-turnstile", {
-        url: SUPABASE_FUNCTION_URL,
-        hasAnon: Boolean(SUPABASE_ANON_KEY),
-        fingerprint: fingerprint?.slice?.(0, 8),
-      });
-
+      const fingerprint = getOrCreateFingerprint();
       const response = await fetch(SUPABASE_FUNCTION_URL, {
         method: "POST",
         headers: {
@@ -139,12 +137,6 @@ function EntryGate({ onComplete }) {
       });
 
       const payload = await response.json().catch(() => ({}));
-
-      console.info("[EntryGate] verify-turnstile response", {
-        status: response.status,
-        ok: response.ok,
-        payloadKeys: payload ? Object.keys(payload) : [],
-      });
 
       if (!response.ok) {
         const message =

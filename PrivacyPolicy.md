@@ -1,5 +1,5 @@
 # Privacy Policy
-Last updated: December 7, 2025
+Last updated: December 12, 2026
 
 This Privacy Policy explains what data HairFetishMap (“the Site,” “we,” “us”) collects, how it is used, and your rights.
 
@@ -15,11 +15,14 @@ When you add a Pin, you voluntarily provide:
 
 Approved Pins become public until expiration or removal.
 
-## 2. Automatically Collected Data
-To operate the service, the Site may collect:
-- IP address, request headers, and browser details via Cloudflare for security, routing, and abuse prevention  
-- Standard map tile request data handled by Protomaps  
+## 2. Automatically Collected Data & Browser Storage
+To operate the service, the Site may collect or store:
+- IP address, request headers, and browser details via Cloudflare for security, routing, and abuse prevention
+- Standard map tile request data handled by Protomaps (or fallback basemap providers)
 - Server-side logs for debugging and security
+- Optional browser location (if you grant location permission in your browser) to center the map on your region
+- Reverse-geocoding lookups via OpenStreetMap Nominatim when you select a location on the map to prefill city/state/country fields
+- Essential local browser storage (`localStorage` and `sessionStorage`) for theme preference, an anti-abuse verification identifier, and your short-lived Turnstile verification session
 
 Logs are retained for up to 30 days unless required to resolve abuse.
 
@@ -36,7 +39,7 @@ For users in the EU/EEA, data is processed on the basis of:
 - Legitimate interests — for operating and securing the Site.
 
 ## 5. Data Sharing
-We share data only with essential service providers such as Cloudflare, Supabase, and Protomaps.  
+We share data only with essential service providers such as Cloudflare, Supabase, Protomaps, OpenStreetMap Nominatim (for reverse geocoding clicked map coordinates), and Resend (to deliver your private pin edit/delete link email).  
 We do not sell personal data or share it with advertisers.
 
 ## 6. Your Rights

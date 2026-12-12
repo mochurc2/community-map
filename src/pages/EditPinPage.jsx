@@ -4,20 +4,30 @@ import MapView from "../components/MapView";
 import Panel from "../components/Panel";
 import EditPinPanel from "../components/EditPinPanel";
 import TitleCard from "../components/TitleCard";
-import { useBubbleOptions } from "../hooks";
+import ConfigErrorNotice from "../components/ConfigErrorNotice";
+import { supabaseConfigError } from "../supabaseClient";
+import { useBubbleOptions, useViewport } from "../hooks";
 import usePinEditForm from "../hooks/usePinEditForm";
 
 export default function EditPinPage({ hasTurnstileSession = false }) {
   const [params] = useSearchParams();
-  const pinId = params.get("id");
-  const token = params.get("token");
+  const [pinId] = useState(() => params.get("id"));
+  const [token] = useState(() => params.get("token"));
   const navigate = useNavigate();
 
-  const { bubbleOptions, customInterestOptions } = useBubbleOptions({
+  useViewport();
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (params.get("token") || params.get("id")) {
+      window.history.replaceState({}, "", "/edit-pin");
+    }
+  }, [params]);
+
+  const { bubbleOptions, customInterestOptions, handleCustomOption } = useBubbleOptions({
     enabled: hasTurnstileSession,
   });
   const interestPopularity = useMemo(() => new Map(), []);
-  const contactPopularity = useMemo(() => new Map(), []);
 
   const editForm = usePinEditForm({
     pinId,
@@ -27,7 +37,7 @@ export default function EditPinPage({ hasTurnstileSession = false }) {
     interestPopularity,
   });
 
-  const [panelPlacement] = useState("side");
+  const [panelPlacement, setPanelPlacement] = useState("side");
   const [activePanel] = useState("edit");
   const [projectionMode, setProjectionMode] = useState("mercator");
   const [mapErrorMessage, setMapErrorMessage] = useState(null);
@@ -36,16 +46,17 @@ export default function EditPinPage({ hasTurnstileSession = false }) {
   const [titleCardBounds, setTitleCardBounds] = useState({ top: 0, bottom: 0, height: 0 });
   const [pinPanelBounds, setPinPanelBounds] = useState(null);
 
-  const pendingPins = useMemo(() => {
-    if (!editForm.locationDirty || !editForm.selectedLocation) return [];
-    return [
-      {
-        id: pinId || "pending-edit",
-        lat: editForm.selectedLocation.lat,
-        lng: editForm.selectedLocation.lng,
-      },
-    ];
-  }, [editForm.locationDirty, editForm.selectedLocation, pinId]);
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const mediaQuery = window.matchMedia("(min-width: 960px), (orientation: landscape)");
+    const updatePlacement = (matches) => {
+      setPanelPlacement(matches ? "side" : "bottom");
+    };
+    updatePlacement(mediaQuery.matches);
+    const handleChange = (event) => updatePlacement(event.matches);
+    mediaQuery.addEventListener("change", handleChange);
+    return () => mediaQuery.removeEventListener("change", handleChange);
+  }, []);
 
   const pendingIcon = editForm.form.icon || "🧭";
 
@@ -98,11 +109,15 @@ export default function EditPinPage({ hasTurnstileSession = false }) {
     };
   }, []);
 
+  if (supabaseConfigError) {
+    return <ConfigErrorNotice message={supabaseConfigError.message} />;
+  }
+
   return (
     <div className="app-shell">
       <MapView
         pins={editForm.initialPin && !editForm.locationDirty ? [editForm.initialPin] : []}
-        pendingPins={pendingPins}
+        pendingPins={[]}
         pendingLocation={editForm.locationDirty ? editForm.selectedLocation : null}
         pendingIcon={pendingIcon}
         enableAddMode
@@ -127,6 +142,30 @@ export default function EditPinPage({ hasTurnstileSession = false }) {
           }
           ref={titleCardRef}
         />
+        {panelPlacement === "side" && (
+          <Panel
+            activePanel={activePanel}
+            placement={panelPlacement}
+            showFullAddForm
+            titleCardHeight={titleCardBounds.height}
+            onClose={confirmExit}
+            ref={pinPanelRef}
+          >
+            <EditPinPanel
+              bubbleOptions={bubbleOptions}
+              onAddInterest={(option) => handleCustomOption("interest_tags", option)}
+              {...editForm}
+            />
+          </Panel>
+        )}
+        {mapErrorMessage && (
+          <div className="status error" style={{ margin: "0.75rem" }}>
+            {mapErrorMessage}
+          </div>
+        )}
+      </div>
+
+      {panelPlacement === "bottom" && (
         <Panel
           activePanel={activePanel}
           placement={panelPlacement}
@@ -136,20 +175,12 @@ export default function EditPinPage({ hasTurnstileSession = false }) {
           ref={pinPanelRef}
         >
           <EditPinPanel
-            pinId={pinId}
-            token={token}
             bubbleOptions={bubbleOptions}
-            contactPopularity={contactPopularity}
-            customInterestOptions={customInterestOptions}
+            onAddInterest={(option) => handleCustomOption("interest_tags", option)}
             {...editForm}
           />
         </Panel>
-        {mapErrorMessage && (
-          <div className="status error" style={{ margin: "0.75rem" }}>
-            {mapErrorMessage}
-          </div>
-        )}
-      </div>
+      )}
     </div>
   );
 }

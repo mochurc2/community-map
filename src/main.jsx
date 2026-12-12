@@ -1,11 +1,13 @@
-import React, { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
-import { BrowserRouter, Routes, Route } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import App from "./App.jsx"; // main map page
 import EntryGate from "./components/EntryGate.jsx";
+import ConfigErrorNotice from "./components/ConfigErrorNotice.jsx";
+import ErrorBoundary from "./components/ErrorBoundary.jsx";
 import EditPinPage from "./pages/EditPinPage.jsx";
 import { ThemeProvider } from "./context";
-import { supabase, supabaseConfigError, setSupabaseAccessToken } from "./supabaseClient";
+import { supabaseConfigError, setSupabaseAccessToken } from "./supabaseClient";
 import "./index.css";
 
 const SESSION_STORAGE_KEY = "turnstile-session";
@@ -28,7 +30,7 @@ const loadStoredSession = () => {
   }
 };
 
-function Root() {
+export function Root() {
   const [turnstileSession, setTurnstileSession] = useState(() => {
     const stored = loadStoredSession();
     if (stored?.token) {
@@ -50,12 +52,8 @@ function Root() {
   }, []);
 
   useEffect(() => {
-    if (!turnstileSession?.expiresAt) return;
+    if (!turnstileSession?.expiresAt) return undefined;
     const remaining = Math.max(0, turnstileSession.expiresAt - Date.now());
-    if (remaining === 0) {
-      clearSession();
-      return undefined;
-    }
     const timeout = setTimeout(() => {
       clearSession();
     }, remaining);
@@ -86,23 +84,21 @@ function Root() {
     [],
   );
 
-  useEffect(() => {
-    if (!turnstileSession?.token) return;
-    setSupabaseAccessToken(turnstileSession.token);
-  }, [turnstileSession]);
+  if (supabaseConfigError) {
+    return <ConfigErrorNotice message={supabaseConfigError.message} />;
+  }
 
   const hasVerifiedSession = import.meta.env.DEV ? true : Boolean(turnstileSession?.token);
-  const shouldRenderRoutes = true;
 
   return (
     <BrowserRouter>
-      {shouldRenderRoutes && (
+      {hasVerifiedSession ? (
         <Routes>
           <Route path="/" element={<App hasTurnstileSession={hasVerifiedSession} />} />
           <Route path="/edit-pin" element={<EditPinPage hasTurnstileSession={hasVerifiedSession} />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
-      )}
-      {!supabaseConfigError && !hasVerifiedSession && (
+      ) : (
         <EntryGate onComplete={handleGateComplete} />
       )}
     </BrowserRouter>
@@ -110,9 +106,9 @@ function Root() {
 }
 
 ReactDOM.createRoot(document.getElementById("root")).render(
-  <ThemeProvider>
-    <Root />
-  </ThemeProvider>
+  <ErrorBoundary>
+    <ThemeProvider>
+      <Root />
+    </ThemeProvider>
+  </ErrorBoundary>
 );
-
-export default Root;

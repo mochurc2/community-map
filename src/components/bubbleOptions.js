@@ -113,16 +113,6 @@ export async function fetchBubbleOptions(client = supabase) {
   return { options, statusMap };
 }
 
-export async function fetchBubbleOptionsWithIds(client = supabase) {
-  const { data, error } = await client
-    .from("bubble_options")
-    .select("id, field, label, status")
-    .order("created_at", { ascending: true });
-
-  if (error) throw error;
-  return data || [];
-}
-
 export async function addBubbleOption(field, label, status = "approved", client = supabase) {
   const { data, error } = await client
     .from("bubble_options")
@@ -134,34 +124,10 @@ export async function addBubbleOption(field, label, status = "approved", client 
   return data;
 }
 
-export async function updateBubbleOption(id, label, status, client = supabase) {
-  const payload = { label };
-  if (status) {
-    payload.status = normalizeStatus(status);
-  }
-
-  const { data, error } = await client
-    .from("bubble_options")
-    .update(payload)
-    .eq("id", id)
-    .select()
-    .single();
-
-  if (error) throw error;
-  return data;
-}
-
-export async function deleteBubbleOption(id, client = supabase) {
-  const { error } = await client
-    .from("bubble_options")
-    .delete()
-    .eq("id", id);
-  if (error) throw error;
-  return true;
-}
+const escapeLikePattern = (value) => value.replace(/[%_\\]/g, "\\$&");
 
 export async function ensurePendingBubbleOption(field, label, client = supabase) {
-  if (!label) return null;
+  if (!label || !client) return null;
   const normalizedLabel = label.trim();
   if (!normalizedLabel) return null;
 
@@ -169,15 +135,11 @@ export async function ensurePendingBubbleOption(field, label, client = supabase)
     .from("bubble_options")
     .select("id, status")
     .eq("field", field)
-    .ilike("label", normalizedLabel)
+    .ilike("label", escapeLikePattern(normalizedLabel))
     .limit(1);
 
   if (!fetchError && existingRows && existingRows.length > 0) {
-    const row = existingRows[0];
-    if (row.status !== "pending") {
-      await updateBubbleOption(row.id, normalizedLabel, row.status, client);
-    }
-    return row;
+    return existingRows[0];
   }
 
   return addBubbleOption(field, normalizedLabel, "pending", client);

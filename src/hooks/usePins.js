@@ -6,7 +6,7 @@ import { normalizeLabel } from '../utils/genderUtils';
 /**
  * Hook to manage pin data fetching and filtering
  */
-export function usePins(filters, isInterestApproved) {
+export function usePins(filters, isInterestApproved, enabled = true) {
   const [pins, setPins] = useState([]);
   const [pinsError, setPinsError] = useState(null);
   const [loadingPins, setLoadingPins] = useState(true);
@@ -16,7 +16,7 @@ export function usePins(filters, isInterestApproved) {
   const [pendingPins, setPendingPins] = useState([]);
 
   const refreshPendingPins = useCallback(async () => {
-    if (!supabase) return;
+    if (!enabled || !supabase) return;
     setPendingPinsLoading(true);
     setPendingPinsError(null);
     try {
@@ -38,13 +38,16 @@ export function usePins(filters, isInterestApproved) {
     } catch (err) {
       console.error(err);
       setPendingPins([]);
-      setPendingPinsError(err.message);
+      setPendingPinsError("Unable to load pending pins right now.");
     } finally {
       setPendingPinsLoading(false);
     }
-  }, [supabase]);
+  }, [enabled]);
 
   useEffect(() => {
+    if (!enabled) return undefined;
+    let cancelled = false;
+
     async function fetchPins() {
       let localDummyPins = [];
       if (import.meta.env.DEV) {
@@ -58,10 +61,13 @@ export function usePins(filters, isInterestApproved) {
         }
       }
 
+      if (cancelled) return;
+
       if (!supabase) {
         if (import.meta.env.DEV) {
           setPins(localDummyPins);
         }
+        setLoadingPins(false);
         return;
       }
 
@@ -95,6 +101,8 @@ export function usePins(filters, isInterestApproved) {
         .eq("status", "approved")
         .or(`never_delete.eq.true,expires_at.is.null,expires_at.gt.${nowIso}`);
 
+      if (cancelled) return;
+
       if (error) {
         console.error(error);
         if (import.meta.env.DEV) {
@@ -102,13 +110,7 @@ export function usePins(filters, isInterestApproved) {
           setPins(localDummyPins);
           setPinsError(null);
         } else {
-          if (error.message?.includes("age")) {
-            setPinsError(
-              "The Supabase schema is missing the 'age' column. Please run the SQL in supabase/schema.sql to refresh your database."
-            );
-          } else {
-            setPinsError(error.message);
-          }
+          setPinsError("Unable to load pins right now. Please refresh and try again.");
         }
       } else {
         const fetchedPins = data || [];
@@ -123,7 +125,11 @@ export function usePins(filters, isInterestApproved) {
 
     fetchPins();
     refreshPendingPins();
-  }, [refreshPendingPins, supabase]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, refreshPendingPins]);
 
   const filteredPins = useMemo(() => {
     return filterPins(pins, filters, isInterestApproved);
@@ -155,7 +161,7 @@ export function usePins(filters, isInterestApproved) {
     const counts = new Map();
     pins.forEach((pin) => {
       Object.entries(pin.contact_methods || {}).forEach(([channel, value]) => {
-        if (!value) return;
+        if (!value || channel.startsWith("__")) return;
         const normalized = normalizeLabel(channel);
         if (!normalized) return;
         counts.set(normalized, (counts.get(normalized) || 0) + 1);

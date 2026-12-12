@@ -28,7 +28,7 @@ npm install
 npm run dev
 ```
 
-3. Open `http://localhost:5173` to view the map.
+3. Open `http://localhost:5174` to view the map.
 
 If the map fails to load, check that `VITE_PROTOMAPS_KEY` or `VITE_PROTOMAPS_STYLE_URL` is set.
 
@@ -65,11 +65,12 @@ Rough layout:
 community-map/
 ├─ public/
 ├─ src/
-│  ├─ App.jsx             # Main map + sidebar + submission form
-│  ├─ MapView.jsx         # MapLibre map & pins rendering with map status banners
-│  ├─ main.jsx            # React entry, React Router setup
-│  ├─ index.css           # Global styles
-│  └─ supabaseClient.js   # Supabase JS client
+│  ├─ App.jsx                      # Main map + sidebar + submission form
+│  ├─ pages/EditPinPage.jsx        # Magic-link pin editor page
+│  ├─ components/MapView.jsx       # MapLibre map & pins rendering with map status banners
+│  ├─ main.jsx                     # React entry, Turnstile gate & React Router setup
+│  ├─ index.css                    # Global styles & design tokens
+│  └─ supabaseClient.js            # Supabase JS client
 ├─ index.html
 ├─ package.json
 ├─ vite.config.js

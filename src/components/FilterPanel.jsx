@@ -1,9 +1,6 @@
 import BubbleSelector from './BubbleSelector';
-import { useFilterContext } from '../context';
-import { useAppContext } from '../context';
-
-const MIN_AGE = 18;
-const MAX_AGE = 100;
+import { useFilterContext, useAppContext } from '../context';
+import { MIN_AGE, MAX_AGE } from '../constants/constants';
 
 /**
  * FilterPanel Component
@@ -54,6 +51,7 @@ export function FilterPanel() {
             <div className="age-range-track" style={ageRangeStyle} aria-hidden="true" />
             <input
               type="range"
+              aria-label="Minimum age"
               min={MIN_AGE}
               max={MAX_AGE}
               value={filters.ageRange[0]}
@@ -61,6 +59,7 @@ export function FilterPanel() {
             />
             <input
               type="range"
+              aria-label="Maximum age"
               min={MIN_AGE}
               max={MAX_AGE}
               value={filters.ageRange[1]}

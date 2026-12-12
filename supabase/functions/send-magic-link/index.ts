@@ -31,23 +31,27 @@ const jsonResponse = (status: number, body: Record<string, unknown>) =>
     },
   });
 
-Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") {
-    return new Response("ok", {
-      headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "POST, OPTIONS",
-        "Access-Control-Allow-Headers": "authorization, content-type",
-      },
-    });
-  }
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+function constantTimeEquals(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const aBytes = encoder.encode(a);
+  const bBytes = encoder.encode(b);
+  const len = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < len; i += 1) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+Deno.serve(async (req) => {
   if (req.method !== "POST") {
     return jsonResponse(405, { error: "Method not allowed" });
   }
 
   const authHeader = req.headers.get("authorization") ?? "";
-  if (authHeader !== `Bearer ${WEBHOOK_SHARED_SECRET}`) {
+  if (!constantTimeEquals(authHeader, `Bearer ${WEBHOOK_SHARED_SECRET}`)) {
     return jsonResponse(401, { error: "Unauthorized" });
   }
 
@@ -67,8 +71,8 @@ Deno.serve(async (req) => {
   const pinId = record?.pin_id as string | undefined;
   const secretToken = record?.secret_token as string | undefined;
 
-  if (!adminEmail || !pinId || !secretToken) {
-    return jsonResponse(400, { error: "admin_email, pin_id, and secret_token are required" });
+  if (!adminEmail || !EMAIL_REGEX.test(adminEmail) || !pinId || !secretToken) {
+    return jsonResponse(400, { error: "Valid admin_email, pin_id, and secret_token are required" });
   }
 
   const magicLink = `${SITE_URL}/edit-pin?id=${encodeURIComponent(pinId)}&token=${encodeURIComponent(secretToken)}`;
@@ -82,7 +86,7 @@ Deno.serve(async (req) => {
   ].join("\n");
 
   try {
-    await resend.emails.send({
+    const { error } = await resend.emails.send({
       from: FROM_EMAIL,
       to: [adminEmail],
       subject,
@@ -93,6 +97,10 @@ Deno.serve(async (req) => {
         <p style="margin-top:12px;color:#555;">Keep this link safe. Anyone with it can edit or delete your pin.</p>
       `,
     });
+    if (error) {
+      console.error("Resend API error", error);
+      return jsonResponse(502, { error: "Failed to send magic link email" });
+    }
   } catch (err) {
     console.error("Resend error", err);
     return jsonResponse(502, { error: "Failed to send magic link email" });

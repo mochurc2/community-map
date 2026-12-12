@@ -32,6 +32,15 @@ const SESSION_TTL_SECONDS = parseInt(
   10
 ) || 900;
 
+const ALLOWED_HOSTNAMES = (Deno.env.get("TURNSTILE_ALLOWED_HOSTNAMES") ?? "")
+  .split(",")
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+const ALLOWED_ORIGINS = (Deno.env.get("ALLOWED_ORIGINS") ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 // Validate that required env vars are present
 if (!SUPABASE_URL || !SERVICE_ROLE_KEY || !JWT_SECRET || !TURNSTILE_SECRET_KEY) {
   throw new Error(
@@ -45,20 +54,50 @@ const supabaseAdmin = createClient(SUPABASE_URL, SERVICE_ROLE_KEY, {
 });
 
 // CORS Headers
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info",
+const getCorsHeaders = (req: Request) => {
+  const requestOrigin = req.headers.get("origin") ?? "";
+  let allowOrigin = "*";
+  if (ALLOWED_ORIGINS.length > 0) {
+    allowOrigin = ALLOWED_ORIGINS.includes(requestOrigin)
+      ? requestOrigin
+      : ALLOWED_ORIGINS[0];
+  }
+  return {
+    "Access-Control-Allow-Origin": allowOrigin,
+    "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info",
+    ...(ALLOWED_ORIGINS.length > 0 ? { Vary: "Origin" } : {}),
+  };
 };
 
 // Helper: JSON Response Builder
-const jsonResponse = (status: number, payload: Record<string, unknown>) =>
+const jsonResponse = (
+  req: Request,
+  status: number,
+  payload: Record<string, unknown>
+) =>
   new Response(JSON.stringify(payload), {
     status,
     headers: {
       "Content-Type": "application/json",
-      ...corsHeaders,
+      ...getCorsHeaders(req),
     },
   });
+
+const IPV4_REGEX =
+  /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+const IPV6_REGEX = /^[0-9a-fA-F:]{2,39}$/;
+
+function extractClientIp(req: Request): string | null {
+  const cfIp = req.headers.get("cf-connecting-ip")?.trim();
+  const realIp = req.headers.get("x-real-ip")?.trim();
+  const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  const candidate = cfIp || realIp || forwarded || "";
+  if (!candidate) return null;
+  if (IPV4_REGEX.test(candidate) || (candidate.includes(":") && IPV6_REGEX.test(candidate))) {
+    return candidate;
+  }
+  return null;
+}
 
 // Helper: Verify Turnstile Token with Cloudflare
 async function verifyTurnstileToken(token: string, ip: string | null) {
@@ -84,9 +123,8 @@ async function verifyTurnstileToken(token: string, ip: string | null) {
   };
 }
 
-// Helper: Generate Rate Limit Key
-const hashKey = (fingerprint: string, ip: string | null) =>
-  `${fingerprint || "anon"}:${ip || "unknown"}`;
+// Helper: Generate IP-based Rate Limit Key (prevents client-side fingerprint rotation bypass)
+const rateLimitKeyForIp = (ip: string | null) => `ip:${ip || "unknown"}`;
 
 // --- MAIN REQUEST HANDLER ---
 Deno.serve(async (req) => {
@@ -94,7 +132,7 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", {
       headers: {
-        ...corsHeaders,
+        ...getCorsHeaders(req),
         "Access-Control-Allow-Methods": "POST, OPTIONS",
       },
     });
@@ -102,7 +140,7 @@ Deno.serve(async (req) => {
 
   // 2. Allow only POST requests
   if (req.method !== "POST") {
-    return jsonResponse(405, { error: "Method not allowed" });
+    return jsonResponse(req, 405, { error: "Method not allowed" });
   }
 
   // 3. SECRET SELECTION LOGIC
@@ -113,23 +151,19 @@ Deno.serve(async (req) => {
   try {
     body = await req.json();
   } catch {
-    return jsonResponse(400, { error: "Invalid JSON body" });
+    return jsonResponse(req, 400, { error: "Invalid JSON body" });
   }
 
   const token = body.token?.trim();
   if (!token) {
-    return jsonResponse(400, { error: "token is required" });
+    return jsonResponse(req, 400, { error: "token is required" });
   }
 
   const fingerprint = (body.fingerprint || "").slice(0, 128);
-  const ip =
-    req.headers.get("cf-connecting-ip") ??
-    req.headers.get("x-real-ip") ??
-    req.headers.get("x-forwarded-for") ??
-    null;
+  const ip = extractClientIp(req);
 
   // 5. Check Rate Limits (RPC call)
-  const rateKey = hashKey(fingerprint, ip);
+  const rateKey = rateLimitKeyForIp(ip);
   const { data: allowed, error: rateError } = await supabaseAdmin.rpc(
     "bump_turnstile_limit",
     {
@@ -141,24 +175,32 @@ Deno.serve(async (req) => {
 
   if (rateError) {
     console.error("Rate limit RPC error:", rateError);
-    return jsonResponse(500, { error: "Rate limit check failed" });
+    return jsonResponse(req, 500, { error: "Rate limit check failed" });
   }
   if (allowed === false) {
-    return jsonResponse(429, { error: "Too many attempts, try again later" });
+    return jsonResponse(req, 429, { error: "Too many attempts, try again later" });
   }
 
   // 6. Verify Turnstile Token
   try {
     const result = await verifyTurnstileToken(token, ip);
     if (!result.success) {
-      return jsonResponse(401, {
+      return jsonResponse(req, 401, {
         error: "Turnstile verification failed",
         codes: result["error-codes"] ?? [],
       });
     }
+    if (ALLOWED_HOSTNAMES.length > 0) {
+      const host = (result.hostname ?? "").toLowerCase();
+      if (!host || !ALLOWED_HOSTNAMES.includes(host)) {
+        return jsonResponse(req, 401, {
+          error: "Turnstile hostname mismatch",
+        });
+      }
+    }
   } catch (err) {
     console.error(err);
-    return jsonResponse(502, { error: "Unable to verify Turnstile token" });
+    return jsonResponse(req, 502, { error: "Unable to verify Turnstile token" });
   }
 
   // 7. Prepare JWT Payload
@@ -194,7 +236,7 @@ Deno.serve(async (req) => {
     signedToken = await create(header, payload, jwtKey);
   } catch (err) {
     console.error("JWT creation failed:", err);
-    return jsonResponse(500, { error: "Internal token error" });
+    return jsonResponse(req, 500, { error: "Internal token error" });
   }
 
   // 9. Log Session (RPC call)
@@ -213,7 +255,7 @@ Deno.serve(async (req) => {
   }
 
   // 10. Return Success
-  return jsonResponse(200, {
+  return jsonResponse(req, 200, {
     token: signedToken,
     expires_in: SESSION_TTL_SECONDS,
     session_id: sessionId,

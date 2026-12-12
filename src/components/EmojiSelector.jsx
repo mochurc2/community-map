@@ -29,7 +29,7 @@ export function EmojiSelector({
         <span>{label}</span>
       </div>
       <p className="helper-text label-helper">{helper}</p>
-      <div className="emoji-scroll" role="listbox" aria-label="Pick an emoji">
+      <div className="emoji-scroll" role="group" aria-label="Pick an emoji">
         <div className="emoji-grid">
           {emojis.map((emoji) => {
             const isSelected = selectedBaseEmoji === emoji;
@@ -50,7 +50,7 @@ export function EmojiSelector({
       {hasSkinToneOptions && (
         <div className="emoji-tone-panel">
           <p className="helper-text label-helper">Choose a skin tone.</p>
-          <div className="emoji-scroll" role="listbox" aria-label="Pick a skin tone">
+          <div className="emoji-scroll" role="group" aria-label="Pick a skin tone">
             <div className="emoji-grid">
               {skinToneOptions.map((emoji) => (
                 <button

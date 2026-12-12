@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { X } from 'lucide-react';
 import { useFeedbackContext } from '../context/FeedbackContext';
 
@@ -21,18 +22,35 @@ export function FeedbackModal() {
     handleFeedbackSubmit,
   } = useFeedbackContext();
 
+  useEffect(() => {
+    if (!feedbackPrompt) return undefined;
+    const handleKeyDown = (e) => {
+      if (e.key === "Escape" && !feedbackSubmitting) {
+        closeFeedback();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [closeFeedback, feedbackPrompt, feedbackSubmitting]);
+
   if (!feedbackPrompt) return null;
 
   return (
-    <div className="feedback-overlay" role="dialog" aria-modal="true">
-      <div className="feedback-backdrop" onClick={closeFeedback} />
+    <div className="feedback-overlay" role="dialog" aria-modal="true" aria-label={feedbackPrompt.kind === "pin_report" ? "Report pin" : "Share site feedback"}>
+      <div className="feedback-backdrop" onClick={feedbackSubmitting ? undefined : closeFeedback} />
       <div className="feedback-card">
         <div className="panel-top" style={{ marginBottom: "0.5rem" }}>
           <div className="panel-title">
             <div className="panel-icon">💬</div>
             <h3>{feedbackPrompt.kind === "pin_report" ? "Report pin" : "Share site feedback"}</h3>
           </div>
-          <button type="button" className="close-button" onClick={closeFeedback}>
+          <button
+            type="button"
+            className="close-button"
+            aria-label="Close"
+            onClick={closeFeedback}
+            disabled={feedbackSubmitting}
+          >
             <X size={22} />
           </button>
         </div>
@@ -48,6 +66,7 @@ export function FeedbackModal() {
               <textarea
                 className="input"
                 rows={4}
+                maxLength={1000}
                 value={feedbackMessage}
                 onChange={(e) => setFeedbackMessage(e.target.value)}
                 placeholder={
@@ -62,6 +81,7 @@ export function FeedbackModal() {
               <input
                 type="text"
                 className="input"
+                maxLength={120}
                 value={feedbackContact}
                 onChange={(e) => setFeedbackContact(e.target.value)}
                 placeholder="Discord @name, email, or other way to reach you"

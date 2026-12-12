@@ -34,6 +34,11 @@ export function useFeedback() {
       return;
     }
 
+    if (!supabase) {
+      setFeedbackError("Service is not configured. Please try again later.");
+      return;
+    }
+
     setFeedbackSubmitting(true);
     setFeedbackError(null);
     setFeedbackStatus(null);
@@ -46,18 +51,23 @@ export function useFeedback() {
       status: "open",
     };
 
-    const { error } = await supabase.from("messages").insert(payload);
+    try {
+      const { error } = await supabase.from("messages").insert(payload);
 
-    if (error) {
-      console.error(error);
-      setFeedbackError(error.message);
-    } else {
-      setFeedbackStatus("Thanks for your note! A moderator will review it soon.");
-      setFeedbackMessage("");
-      setFeedbackContact("");
+      if (error) {
+        console.error(error);
+        setFeedbackError("Unable to send your message right now. Please try again.");
+      } else {
+        setFeedbackStatus("Thanks for your note! A moderator will review it soon.");
+        setFeedbackMessage("");
+        setFeedbackContact("");
+      }
+    } catch (err) {
+      console.error(err);
+      setFeedbackError("Unable to send your message right now. Please try again.");
+    } finally {
+      setFeedbackSubmitting(false);
     }
-
-    setFeedbackSubmitting(false);
   };
 
   return {

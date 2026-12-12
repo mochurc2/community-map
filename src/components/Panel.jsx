@@ -53,7 +53,7 @@ function PanelBase({
           <div className="panel-icon">{panelTitle.icon}</div>
           <h3>{panelTitle.label}</h3>
         </div>
-        <button type="button" className="close-button" onClick={onClose}>
+        <button type="button" className="close-button" aria-label="Close" onClick={onClose}>
           <X size={24} />
         </button>
       </div>

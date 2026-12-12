@@ -30,6 +30,7 @@ export const TitleCard = forwardRef(function TitleCard(
         <button
           type="button"
           className={`icon-pill ${activePanel === "info" ? "active" : ""}`}
+          aria-pressed={activePanel === "info"}
           onClick={() => onTogglePanel("info")}
         >
           <Info size={18} />
@@ -38,6 +39,7 @@ export const TitleCard = forwardRef(function TitleCard(
         <button
           type="button"
           className={`icon-pill ${activePanel === "add" ? "active" : ""}`}
+          aria-pressed={activePanel === "add"}
           onClick={() => onTogglePanel("add")}
         >
           <Plus size={18} />
@@ -46,6 +48,7 @@ export const TitleCard = forwardRef(function TitleCard(
         <button
           type="button"
           className={`icon-pill ${activePanel === "filter" ? "active" : ""}`}
+          aria-pressed={activePanel === "filter"}
           onClick={() => onTogglePanel("filter")}
         >
           <Filter size={18} />

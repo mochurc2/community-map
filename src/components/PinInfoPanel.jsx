@@ -31,6 +31,7 @@ export function PinInfoPanel({ pin, isInterestApproved, showAllInterests = false
     ? pin.interest_tags.filter(interestFilter)
     : [];
   const pinContactLinks = Object.entries(pin.contact_methods || {})
+    .filter(([channel]) => !channel.startsWith("__"))
     .map(([channel, value]) => buildContactLink(channel, value))
     .filter(Boolean);
 

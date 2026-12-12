@@ -37,7 +37,7 @@ export function PinCard({
           <h3>{pin.nickname || "Unnamed pin"}</h3>
         </div>
         <div className="panel-actions">
-          <button type="button" className="close-button" onClick={onClose}>
+          <button type="button" className="close-button" aria-label="Close" onClick={onClose}>
             <X size={24} />
           </button>
         </div>

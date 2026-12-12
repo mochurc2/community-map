@@ -1,14 +1,23 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "../supabaseClient";
-import { randomizeLocation, validateContactValue } from "../components/pinUtils";
+import { randomizeLocation, reverseGeocode, validateContactValue } from "../components/pinUtils";
 import {
   normalizeLabel,
   getCanonicalBaseGender,
   isBaseGenderLabel,
+  isTransLabel,
   sanitizeGenderSelection,
 } from "../utils/genderUtils";
+import { EMOJI_REGEX, MIN_AGE, MAX_AGE, SKIN_TONE_GROUPS } from "../constants/constants";
 
-const EMOJI_REGEX = /\p{Extended_Pictographic}/u;
+const getBaseEmoji = (emoji) => {
+  if (!emoji) return "";
+  return (
+    Object.entries(SKIN_TONE_GROUPS).find(([, variants]) => variants.includes(emoji))?.[0] ||
+    emoji
+  );
+};
+
 const SAVE_SUCCESS_MESSAGE = "Your edits have been saved. Your pin is now pending review.";
 const LINK_ERROR_MESSAGE = "Error: your pin has been deleted or there is a problem with your link.";
 
@@ -54,30 +63,28 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
   const [fatalError, setFatalError] = useState(null);
   const [hasAdminEmail, setHasAdminEmail] = useState(false);
   const [initialAdminEmail, setInitialAdminEmail] = useState("");
+  const [contactErrors, setContactErrors] = useState({});
+  const geocodeAbortRef = useRef(null);
 
-  const contactOptionList = bubbleOptions?.contact_methods || [];
+  useEffect(() => () => {
+    geocodeAbortRef.current?.abort();
+  }, []);
 
-  const deriveContactChannels = useCallback(
-    (methods = {}) => {
-      const channels = [];
-      contactOptionList.forEach((label) => {
-        if (methods[label] !== undefined && methods[label] !== null && methods[label] !== "") {
-          channels.push(label);
-        }
-      });
-      // include anything else present
-      Object.keys(methods || {}).forEach((key) => {
-        if (!channels.includes(key)) channels.push(key);
-      });
-      return channels;
-    },
-    [contactOptionList]
+  const contactOptionList = useMemo(
+    () => bubbleOptions?.contact_methods || [],
+    [bubbleOptions?.contact_methods]
   );
 
   const loadPin = useCallback(async () => {
     if (!pinId || !token) {
       setError(LINK_ERROR_MESSAGE);
       setFatalError(LINK_ERROR_MESSAGE);
+      setLoading(false);
+      return;
+    }
+    if (!supabase) {
+      setError("Service is not configured. Please try again later.");
+      setFatalError("Service is not configured. Please try again later.");
       setLoading(false);
       return;
     }
@@ -99,8 +106,13 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
 
       const pin = data.pin;
       const adminEmailValue = data.admin_email || "";
-      const channels = deriveContactChannels(pin.contact_methods || {});
-      setInitialPin(pin);
+      const sanitizedMethods = Object.fromEntries(
+        Object.entries(pin.contact_methods || {}).filter(([key]) => !key.startsWith("__"))
+      );
+      const channels = Object.keys(sanitizedMethods).filter(
+        (key) => sanitizedMethods[key] !== undefined && sanitizedMethods[key] !== null && sanitizedMethods[key] !== ""
+      );
+      setInitialPin({ ...pin, contact_methods: sanitizedMethods });
       setHasAdminEmail(Boolean(data.has_admin_email));
       setInitialAdminEmail(adminEmailValue);
       setForm({
@@ -112,7 +124,7 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
         seeking: Array.isArray(pin.seeking) ? pin.seeking : [],
         interest_tags: Array.isArray(pin.interest_tags) ? pin.interest_tags : [],
         note: pin.note || "",
-        contact_methods: pin.contact_methods || {},
+        contact_methods: sanitizedMethods,
         contact_channels: channels,
         city: pin.city || "",
         state_province: pin.state_province || "",
@@ -121,6 +133,7 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
         expires_at: toDateInput(pin.expires_at),
         never_delete: Boolean(pin.never_delete),
       });
+      setContactErrors({});
       setSelectedLocation(
         typeof pin.lat === "number" && typeof pin.lng === "number"
           ? { lat: pin.lat, lng: pin.lng }
@@ -135,7 +148,7 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
     } finally {
       setLoading(false);
     }
-  }, [deriveContactChannels, pinId, token]);
+  }, [pinId, token]);
 
   useEffect(() => {
     loadPin();
@@ -165,6 +178,13 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
       });
       return { ...prev, contact_channels: channels, contact_methods: nextMethods };
     });
+    setContactErrors((prev) => {
+      const next = { ...prev };
+      Object.keys(next).forEach((key) => {
+        if (!channels.includes(key)) delete next[key];
+      });
+      return next;
+    });
     setError(null);
     setSuccess(null);
   };
@@ -174,6 +194,16 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
       ...prev,
       contact_methods: { ...prev.contact_methods, [channel]: value },
     }));
+    const validation = value.trim() ? validateContactValue(channel, value) : { valid: true };
+    setContactErrors((prev) => {
+      const next = { ...prev };
+      if (validation.valid) {
+        delete next[channel];
+      } else {
+        next[channel] = validation.message;
+      }
+      return next;
+    });
     setError(null);
     setSuccess(null);
   };
@@ -194,52 +224,22 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
   };
 
   const autofillLocation = useCallback(async (lat, lng) => {
+    geocodeAbortRef.current?.abort();
+    const controller = new AbortController();
+    geocodeAbortRef.current = controller;
     try {
-      const response = await fetch(
-        `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=10&addressdetails=1`,
-        {
-          headers: {
-            "Accept-Language": "en",
-            "User-Agent": "community-map/1.0",
-          },
-        }
-      );
-      if (!response.ok) return;
-      const data = await response.json();
-      const cityCandidate =
-        data?.address?.city ||
-        data?.address?.town ||
-        data?.address?.village ||
-        data?.address?.hamlet ||
-        data?.address?.county ||
-        "";
-      const countryCandidate = data?.address?.country || "";
-      const countryCode = data?.address?.country_code
-        ? data.address.country_code.toUpperCase()
-        : "";
-
-      const regionIso =
-        data?.address?.state_code ||
-        data?.address?.["ISO3166-2-lvl4"] ||
-        data?.address?.["ISO3166-2-lvl6"] ||
-        "";
-      const regionName =
-        data?.address?.state ||
-        data?.address?.region ||
-        data?.address?.province ||
-        data?.address?.county ||
-        "";
-      const regionAbbr = regionIso ? regionIso.split("-").pop() : "";
-      const region = regionAbbr || regionName;
+      const result = await reverseGeocode(lat, lng, controller.signal);
+      if (!result || controller.signal.aborted) return;
 
       setForm((prev) => ({
         ...prev,
-        city: cityCandidate || prev.city,
-        state_province: region || prev.state_province,
-        country: countryCode || countryCandidate || prev.country,
-        country_code: countryCode || prev.country_code,
+        city: result.city || prev.city,
+        state_province: result.stateProvince || prev.state_province,
+        country: result.country || prev.country,
+        country_code: result.countryCode || prev.country_code,
       }));
     } catch (err) {
+      if (err?.name === "AbortError") return;
       console.error("Error reverse geocoding", err);
     }
   }, []);
@@ -270,9 +270,9 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
     const patch = {};
 
     const numAge = form.age ? Number(form.age) : null;
-    const ageValid = !form.age || (!Number.isNaN(numAge) && numAge >= 18 && numAge <= 120);
+    const ageValid = !form.age || (!Number.isNaN(numAge) && numAge >= MIN_AGE && numAge <= MAX_AGE);
     if (!ageValid) {
-      throw new Error("Age must be a number between 18 and 120.");
+      throw new Error(`Age must be a number between ${MIN_AGE} and ${MAX_AGE}.`);
     }
 
     const baseGender = getCanonicalBaseGender(form.genders.find(isBaseGenderLabel)) ||
@@ -282,7 +282,8 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
     const comparer = (a, b) => JSON.stringify(a ?? null) !== JSON.stringify(b ?? null);
 
     if (form.icon && form.icon !== initialPin.icon) patch.icon = form.icon;
-    if (form.nickname.trim() && form.nickname !== initialPin.nickname) {
+    if (form.nickname.trim() && form.nickname.trim() !== initialPin.nickname) {
+      if (form.nickname.trim().length > 12) throw new Error("Nickname must be 12 characters or fewer.");
       if (EMOJI_REGEX.test(form.nickname.trim())) throw new Error("Nicknames cannot include emoji characters.");
       patch.nickname = form.nickname.trim();
     }
@@ -318,10 +319,13 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
     if (form.city !== initialPin.city) patch.city = form.city || null;
     if (form.state_province !== initialPin.state_province) patch.state_province = form.state_province || null;
 
-    if (form.never_delete !== initialPin.never_delete) patch.never_delete = Boolean(form.never_delete);
-    const expiresIso = form.never_delete || !form.expires_at ? null : `${form.expires_at}T23:59:00Z`;
-    if ((expiresIso || null) !== (initialPin.expires_at || null)) {
-      patch.expires_at = expiresIso;
+    if (Boolean(form.never_delete) !== Boolean(initialPin.never_delete)) {
+      patch.never_delete = Boolean(form.never_delete);
+    }
+    const initialDateInput = toDateInput(initialPin.expires_at);
+    const nextDateInput = form.never_delete ? "" : form.expires_at || "";
+    if (nextDateInput !== initialDateInput || (Boolean(form.never_delete) && initialPin.expires_at)) {
+      patch.expires_at = nextDateInput ? `${nextDateInput}T23:59:00Z` : null;
     }
 
     if (
@@ -357,6 +361,11 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
         setSubmitting(false);
         return;
       }
+      if (trimmedNickname.length > 12) {
+        setError("Nickname must be 12 characters or fewer.");
+        setSubmitting(false);
+        return;
+      }
       if (EMOJI_REGEX.test(trimmedNickname)) {
         setError("Nicknames cannot include emoji characters.");
         setSubmitting(false);
@@ -369,14 +378,21 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
         setSubmitting(false);
         return;
       }
-      if (ageNumber < 18 || ageNumber > 120) {
-        setError("Enter an age between 18 and 120.");
+      if (ageNumber < MIN_AGE || ageNumber > MAX_AGE) {
+        setError(`Enter an age between ${MIN_AGE} and ${MAX_AGE}.`);
         setSubmitting(false);
         return;
       }
 
       if (!Array.isArray(form.genders) || form.genders.length === 0) {
         setError("Select at least one gender option.");
+        setSubmitting(false);
+        return;
+      }
+      const hasTransSelection = form.genders.some(isTransLabel);
+      const baseGenderSelection = form.genders.find(isBaseGenderLabel);
+      if (hasTransSelection && !baseGenderSelection) {
+        setError("Select Man, Woman, or Non-binary in addition to Trans.");
         setSubmitting(false);
         return;
       }
@@ -410,11 +426,13 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
         }
       });
       if (Object.keys(contactValidationErrors).length > 0) {
+        setContactErrors(contactValidationErrors);
         const firstError = Object.values(contactValidationErrors)[0];
         setError(firstError || "Please add valid contact info before saving.");
         setSubmitting(false);
         return;
       }
+      setContactErrors({});
 
       // Admin email handling
       const trimmedAdminEmail = (form.admin_email || "").trim();
@@ -525,6 +543,10 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
     });
   }, [bubbleOptions?.interest_tags, customInterestOptions, form.interest_tags, interestPopularity]);
 
+  const selectedBaseEmoji = useMemo(() => getBaseEmoji(form.icon), [form.icon]);
+  const skinToneOptions = SKIN_TONE_GROUPS[selectedBaseEmoji] || [];
+  const hasSkinToneOptions = Boolean(skinToneOptions.length > 1);
+
   return {
     form,
     setForm,
@@ -544,6 +566,10 @@ export function usePinEditForm({ pinId, token, bubbleOptions, customInterestOpti
     hasCompleted,
     completionMessage,
     hasAdminEmail,
+    contactErrors,
+    selectedBaseEmoji,
+    skinToneOptions,
+    hasSkinToneOptions,
     handleChange,
     handleContactChannels,
     handleContactInput,

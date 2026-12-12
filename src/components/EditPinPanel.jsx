@@ -1,39 +1,21 @@
 import BubbleSelector from "./BubbleSelector";
 import EmojiSelector from "./EmojiSelector";
-import { EMOJI_CHOICES } from "../constants/constants";
-import { defaultExpiryDate } from "../util";
-
-const contactPlaceholders = {
-  Email: "name@example.com",
-  Discord: "username1234",
-  Reddit: "u/username",
-  Instagram: "@username",
-  Snapchat: "@username",
-  Tumblr: "username",
-  "X/Twitter": "@username",
-  Youtube: "Full YouTube link",
-  Website: "https://example.com",
-  OnlyFans: "@username",
-  Recon: "username only",
-  recon: "username only",
-  "recon.com": "username only",
-  Signal: "+1 555 123 4567",
-  Telegram: "@username or t.me/link",
-  WhatsApp: "+1 555 123 4567",
-  Bluesky: "@name.bsky.social",
-};
+import { CONTACT_PLACEHOLDERS, EMOJI_CHOICES, MAX_AGE, MIN_AGE } from "../constants/constants";
+import { defaultExpiryDate, todayDateInput } from "../util";
 
 export default function EditPinPanel({
   form,
   setForm,
-  selectedLocation,
   locationLabel,
   locationDetails,
   bubbleOptions,
-  customInterestOptions,
   contactOptionList,
-  contactPopularity,
+  contactErrors = {},
   interestOptionsForForm,
+  selectedBaseEmoji,
+  skinToneOptions = [],
+  hasSkinToneOptions = false,
+  onAddInterest,
   handleChange,
   handleContactChannels,
   handleContactInput,
@@ -56,6 +38,10 @@ export default function EditPinPanel({
   const setInterests = (value) => setForm((prev) => ({ ...prev, interest_tags: value }));
   const finalMessage =
     completionMessage || success || "Your edits have been saved. Your pin is now pending review.";
+  const ageNumber = Number(form.age);
+  const showAgeWarning =
+    form.age !== "" && (Number.isNaN(ageNumber) || ageNumber < MIN_AGE || ageNumber > MAX_AGE);
+  const minExpiryDate = todayDateInput();
 
   if (fatalError) {
     return (
@@ -98,10 +84,10 @@ export default function EditPinPanel({
           <EmojiSelector
             emojis={EMOJI_CHOICES}
             selectedIcon={form.icon}
-            selectedBaseEmoji={form.icon}
+            selectedBaseEmoji={selectedBaseEmoji}
             onSelect={handleEmojiSelect}
-            skinToneOptions={[]}
-            hasSkinToneOptions={false}
+            skinToneOptions={skinToneOptions}
+            hasSkinToneOptions={hasSkinToneOptions}
           />
 
           <label className="label">
@@ -131,10 +117,13 @@ export default function EditPinPanel({
               value={form.age}
               onChange={handleChange}
               className="input"
-              min={18}
-              max={120}
+              min={MIN_AGE}
+              max={MAX_AGE}
               required
             />
+            {showAgeWarning && (
+              <span className="field-error">Enter an age between {MIN_AGE} and {MAX_AGE}.</span>
+            )}
           </label>
 
           <BubbleSelector
@@ -162,6 +151,7 @@ export default function EditPinPanel({
             multiple
             value={form.interest_tags}
             onChange={setInterests}
+            onAddOption={onAddInterest}
             allowCustom
             prioritizeSelected
             showHiddenCount
@@ -199,18 +189,22 @@ export default function EditPinPanel({
 
             {form.contact_channels.length > 0 && (
               <div className="contact-grid">
-                {form.contact_channels.map((channel) => (
-                  <label key={channel} className="label">
-                    {channel}
-                    <input
-                      type="text"
-                      className="input"
-                      value={form.contact_methods[channel] || ""}
-                      onChange={(e) => handleContactInput(channel, e.target.value)}
-                      placeholder={contactPlaceholders[channel] || "Add handle or link"}
-                    />
-                  </label>
-                ))}
+                {form.contact_channels.map((channel) => {
+                  const contactError = contactErrors[channel];
+                  return (
+                    <label key={channel} className="label">
+                      {channel}
+                      <input
+                        type="text"
+                        className="input"
+                        value={form.contact_methods[channel] || ""}
+                        onChange={(e) => handleContactInput(channel, e.target.value)}
+                        placeholder={CONTACT_PLACEHOLDERS[channel] || "Add handle or link"}
+                      />
+                      {contactError && <span className="field-error">{contactError}</span>}
+                    </label>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -249,6 +243,7 @@ export default function EditPinPanel({
                   type="date"
                   className="input"
                   value={form.expires_at}
+                  min={minExpiryDate}
                   disabled={form.never_delete}
                   onChange={(e) =>
                     setForm((prev) => ({
@@ -291,7 +286,6 @@ export default function EditPinPanel({
               className="danger"
               onClick={handleDelete}
               disabled={submitting}
-              style={{ background: "#b00020" }}
             >
               Delete pin
             </button>

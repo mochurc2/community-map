@@ -1,30 +1,9 @@
 import { CalendarClock } from 'lucide-react';
 import BubbleSelector from './BubbleSelector';
 import EmojiSelector from './EmojiSelector';
-import { EMOJI_CHOICES } from '../constants/constants';
-import { defaultExpiryDate } from '../util.js';
-import { usePinFormContext } from '../context';
-import { useAppContext } from '../context';
-
-const contactPlaceholders = {
-  Email: "name@example.com",
-  Discord: "username1234",
-  Reddit: "u/username",
-  Instagram: "@username",
-  Snapchat: "@username",
-  Tumblr: "username",
-  "X/Twitter": "@username",
-  Youtube: "Full YouTube link",
-  Website: "https://example.com",
-  OnlyFans: "@username",
-  Recon: "username only",
-  recon: "username only",
-  "recon.com": "username only",
-  Signal: "+1 555 123 4567",
-  Telegram: "@username or t.me/link",
-  WhatsApp: "+1 555 123 4567",
-  Bluesky: "@name.bsky.social",
-};
+import { CONTACT_PLACEHOLDERS, EMOJI_CHOICES, MAX_AGE, MIN_AGE } from '../constants/constants';
+import { defaultExpiryDate, todayDateInput } from '../util.js';
+import { usePinFormContext, useAppContext } from '../context';
 
 /**
  * AddPinPanel Component
@@ -62,7 +41,6 @@ export function AddPinPanel() {
   const {
     bubbleOptions,
     handleCustomOption,
-    isInterestApproved,
     orderedContactOptions,
     panelPlacement,
     showFullAddForm,
@@ -71,7 +49,8 @@ export function AddPinPanel() {
 
   const ageNumber = Number(form.age);
   const showAgeWarning =
-    form.age !== "" && (Number.isNaN(ageNumber) || ageNumber < 18 || ageNumber > 120);
+    form.age !== "" && (Number.isNaN(ageNumber) || ageNumber < MIN_AGE || ageNumber > MAX_AGE);
+  const minExpiryDate = todayDateInput();
 
   const addPanelIntro = hasSubmitted ? null : (
     <div className="panel-section">
@@ -231,7 +210,7 @@ export function AddPinPanel() {
             </div>
             <p className="helper-text label-helper">
               Required. We will email you a private edit/delete link. This email is never shown on the
-              map and cannot be changed later, so use one you can access.
+              map, and you can update it later using your edit link.
             </p>
             <input
               type="email"
@@ -267,7 +246,7 @@ export function AddPinPanel() {
                         className="input"
                         value={form.contact_methods[channel] || ""}
                         onChange={(e) => handleContactInput(channel, e.target.value)}
-                        placeholder={contactPlaceholders[channel] || "Add handle or link"}
+                        placeholder={CONTACT_PLACEHOLDERS[channel] || "Add handle or link"}
                       />
                       {contactError && <span className="field-error">{contactError}</span>}
                     </label>
@@ -292,6 +271,7 @@ export function AddPinPanel() {
                   type="date"
                   className="input"
                   value={form.expires_at}
+                  min={minExpiryDate}
                   disabled={form.never_delete}
                   onChange={(e) =>
                     setForm((prev) => ({
