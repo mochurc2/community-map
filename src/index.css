@@ -1178,19 +1178,37 @@ textarea {
 }
 
 .pin-panel .panel-icon {
+  width: 32px;
+  height: 32px;
   font-size: 1.5rem;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.pin-panel .panel-title {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.pin-panel .panel-title h3 {
+  font-size: 1.15rem;
+  line-height: 1.2;
 }
 
 .pin-panel-body {
-  padding-top: 0;
+  padding-top: 0.35rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
 }
 
 .pin-subtitle-group {
   display: flex;
   flex-direction: column;
   gap: 0.15rem;
-  margin-top: 0.4rem;
-  margin-bottom: 0.95rem;
+  margin: 0;
 }
 
 .pin-subtitle-line {
@@ -1198,7 +1216,7 @@ textarea {
   font-size: var(--subtext-size);
   color: var(--subtext-color);
   font-weight: 400;
-  line-height: 1.35;
+  line-height: 1.5;
 }
 
 .pin-nav-row {
@@ -1206,7 +1224,7 @@ textarea {
   justify-content: space-between;
   align-items: center;
   gap: 0.75rem;
-  margin-top: 0.5rem;
+  margin-top: 0.1rem;
   padding: 0 1rem 1rem;
 }
 
@@ -1218,30 +1236,36 @@ textarea {
 }
 
 .pin-section {
-  display: grid;
-  gap: 0.45rem;
-  margin-top: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin: 0;
 }
 
 .pin-contact-section {
-  margin-top: 0.9rem;
+  margin: 0;
 }
 
 .pin-note {
   margin: 0;
-  color: var(--color-text-secondary);
+  font-size: var(--subtext-size);
+  color: var(--subtext-color);
+  font-weight: 400;
   line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .pin-interests-list {
   margin: 0;
   font-size: var(--subtext-size);
-  color: var(--color-text-muted);
+  color: var(--subtext-color);
+  font-weight: 400;
   line-height: 1.5;
   word-break: break-word;
 }
 
-.pin-interests-label {
+.pin-inline-label {
   font-weight: var(--font-weight-semibold);
   color: var(--color-text-secondary);
 }

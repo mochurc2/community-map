@@ -1,5 +1,35 @@
+import { useEffect, useRef, useState } from 'react';
 import { Chip, ChipGroup } from './Chip';
 import { buildContactLink, getGenderList } from './pinUtils';
+
+/**
+ * Helper to copy text to the clipboard with a legacy fallback.
+ */
+async function copyText(text) {
+  if (!text) return false;
+  try {
+    if (navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'absolute';
+    textarea.style.left = '-9999px';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Helper to format a list of strings into a readable sentence (e.g. "A, B, and C")
@@ -29,7 +59,26 @@ export function PinInfoPanel({
   getApprovedInterestLabel,
   showAllInterests = false,
 }) {
+  const [copiedKey, setCopiedKey] = useState(null);
+  const copyTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
   if (!pin) return null;
+
+  const handleCopy = async (key, text) => {
+    const ok = await copyText(text);
+    if (!ok) return;
+    setCopiedKey(key);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      setCopiedKey((current) => (current === key ? null : current));
+    }, 2000);
+  };
 
   const selectedSeeking = Array.isArray(pin.seeking) ? pin.seeking : [];
   const rawInterests = Array.isArray(pin.interest_tags) ? pin.interest_tags : [];
@@ -58,8 +107,12 @@ export function PinInfoPanel({
 
   const pinContactLinks = Object.entries(pin.contact_methods || {})
     .filter(([channel]) => !channel.startsWith("__"))
-    .map(([channel, value]) => buildContactLink(channel, value))
-    .filter(Boolean);
+    .map(([channel, value]) => ({
+      channel,
+      rawValue: value?.toString?.().trim() || "",
+      link: buildContactLink(channel, value),
+    }))
+    .filter((entry) => Boolean(entry.link));
 
   const selectedGenderList = getGenderList(pin.genders, pin.gender_identity);
   const pinLocationText = [pin.city, pin.state_province, pin.country || pin.country_code]
@@ -87,11 +140,14 @@ export function PinInfoPanel({
       {(pin.note || selectedInterestTags.length > 0) && (
         <div className="pin-section">
           {pin.note && (
-            <p className="pin-note">{pin.note}</p>
+            <p className="pin-note">
+              <span className="pin-inline-label">About: </span>
+              {pin.note}
+            </p>
           )}
           {selectedInterestTags.length > 0 && (
             <p className="pin-interests-list">
-              <span className="pin-interests-label">Interests: </span>
+              <span className="pin-inline-label">Interests: </span>
               {selectedInterestTags.join(", ")}
             </p>
           )}
@@ -101,16 +157,45 @@ export function PinInfoPanel({
       {pinContactLinks.length > 0 && (
         <div className="pin-section pin-contact-section">
           <ChipGroup>
-            {pinContactLinks.map(({ label, href, displayText }) => (
-              <Chip
-                key={href ? `${label}-${href}` : `${label}-${displayText}`}
-                href={href}
-                variant={href ? 'default' : 'static'}
-                className={href ? 'link-bubble' : ''}
-              >
-                {displayText || label}
-              </Chip>
-            ))}
+            {pinContactLinks.map(({ channel, rawValue, link }) => {
+              const { label, href, displayText } = link;
+              if (href) {
+                return (
+                  <Chip
+                    key={`${channel}-${href}`}
+                    href={href}
+                    variant="default"
+                    className="link-bubble"
+                  >
+                    {displayText || label}
+                  </Chip>
+                );
+              }
+              const copyKey = `${channel}-${rawValue}`;
+              const isDiscord = channel.toLowerCase() === "discord";
+              if (isDiscord && rawValue) {
+                const isCopied = copiedKey === copyKey;
+                return (
+                  <Chip
+                    key={copyKey}
+                    variant="default"
+                    className="link-bubble"
+                    onClick={() => handleCopy(copyKey, rawValue)}
+                    title={isCopied ? "Copied!" : "Click to copy username"}
+                  >
+                    {isCopied ? "Copied" : displayText || label}
+                  </Chip>
+                );
+              }
+              return (
+                <Chip
+                  key={`${label}-${displayText}`}
+                  variant="static"
+                >
+                  {displayText || label}
+                </Chip>
+              );
+            })}
           </ChipGroup>
         </div>
       )}
