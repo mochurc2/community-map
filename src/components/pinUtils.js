@@ -142,10 +142,18 @@ const extractReconHandle = (value) => {
   const { valid, normalized } = isValidUrl(trimmed);
   if (valid && hasAllowedHostname(normalized, ["recon.com"])) {
     const parts = new URL(normalized).pathname.split("/").filter(Boolean);
-    const candidate = parts[0]?.toLowerCase() === "en" ? parts[1] : parts[0];
-    if (candidate && /^[A-Za-z0-9._-]{2,32}$/i.test(candidate)) return candidate;
+    const first = parts[0]?.toLowerCase() === "en" ? parts[1] : parts[0];
+    if (!first) return "";
+    const firstLower = first.toLowerCase();
+    if (firstLower === "profiles" || firstLower === "links" || firstLower === "profile") {
+      return "";
+    }
+    const candidate = stripAt(first);
+    if (/^[A-Za-z0-9._-]{2,32}$/i.test(candidate)) return candidate;
+    return "";
   }
-  const handle = stripAt(trimmed).replace(/^recon\.com\/?/i, "");
+  const stripped = trimmed.replace(/^(?:www\.)?recon\.com\/(?:en\/)?/i, "");
+  const handle = stripAt(stripped);
   return /^[A-Za-z0-9._-]{2,32}$/i.test(handle) ? handle : "";
 };
 
@@ -403,8 +411,8 @@ export const buildContactLink = (channel, rawValue) => {
     case "recon.com": {
       const handle = extractReconHandle(value);
       if (handle) {
-        const href = `https://recon.com/${encodeURIComponent(handle)}`;
-        return { label: "Recon", href, displayText: `recon.com/${handle}` };
+        const href = `https://www.recon.com/@${encodeURIComponent(handle)}`;
+        return { label: "Recon", href, displayText: `recon.com/@${handle}` };
       }
       const { valid, normalized } = isValidUrl(value);
       if (valid && hasAllowedHostname(normalized, ["recon.com"])) {
