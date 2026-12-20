@@ -86,25 +86,20 @@ export function PinInfoPanel({
 
       {(pin.note || selectedInterestTags.length > 0) && (
         <div className="pin-section">
-          <span className="eyebrow">About</span>
           {pin.note && (
             <p className="pin-note">{pin.note}</p>
           )}
           {selectedInterestTags.length > 0 && (
-            <ChipGroup>
-              {selectedInterestTags.map((item) => (
-                <Chip key={item} variant="static">
-                  {item}
-                </Chip>
-              ))}
-            </ChipGroup>
+            <p className="pin-interests-list">
+              <span className="pin-interests-label">Interests: </span>
+              {selectedInterestTags.join(", ")}
+            </p>
           )}
         </div>
       )}
 
       {pinContactLinks.length > 0 && (
-        <div className="pin-section">
-          <span className="eyebrow">Contact</span>
+        <div className="pin-section pin-contact-section">
           <ChipGroup>
             {pinContactLinks.map(({ label, href, displayText }) => (
               <Chip

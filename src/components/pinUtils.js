@@ -313,6 +313,11 @@ export const validateContactValue = (channel, rawValue) => {
   }
 };
 
+const formatDisplayUrl = (value) => {
+  if (typeof value !== "string") return value;
+  return value.replace(/^https?:\/\//i, "").replace(/^www\./i, "");
+};
+
 export const buildContactLink = (channel, rawValue) => {
   if (typeof rawValue !== "string") return null;
   if (typeof channel === "string" && channel.startsWith("__")) return null;
@@ -331,7 +336,7 @@ export const buildContactLink = (channel, rawValue) => {
       return {
         label: channel,
         href,
-        displayText: `https://instagram.com/${handle}`,
+        displayText: `instagram.com/${handle}`,
       };
     }
     case "Snapchat": {
@@ -340,7 +345,7 @@ export const buildContactLink = (channel, rawValue) => {
       return {
         label: channel,
         href,
-        displayText: `https://www.snapchat.com/add/${handle}`,
+        displayText: `snapchat.com/add/${handle}`,
       };
     }
     case "X/Twitter": {
@@ -349,7 +354,7 @@ export const buildContactLink = (channel, rawValue) => {
       return {
         label: channel,
         href,
-        displayText: `https://twitter.com/${handle}`,
+        displayText: `twitter.com/${handle}`,
       };
     }
     case "Reddit": {
@@ -358,7 +363,7 @@ export const buildContactLink = (channel, rawValue) => {
       return {
         label: channel,
         href,
-        displayText: `https://reddit.com/u/${handle}`,
+        displayText: `reddit.com/u/${handle}`,
       };
     }
     case "Discord":
@@ -369,7 +374,7 @@ export const buildContactLink = (channel, rawValue) => {
       return {
         label: channel,
         href: `https://${handle}.tumblr.com`,
-        displayText: `https://${handle}.tumblr.com`,
+        displayText: `${handle}.tumblr.com`,
       };
     }
     case "Youtube": {
@@ -377,12 +382,12 @@ export const buildContactLink = (channel, rawValue) => {
       if (!valid || !hasAllowedHostname(normalized, ["youtube.com", "youtu.be"])) {
         return { label: channel, displayText: value };
       }
-      return { label: channel, href: normalized, displayText: normalized };
+      return { label: channel, href: normalized, displayText: formatDisplayUrl(normalized) };
     }
     case "Website": {
       const { valid, normalized } = isValidUrl(value);
       if (!valid) return { label: channel, displayText: value };
-      return { label: channel, href: normalized, displayText: normalized };
+      return { label: channel, href: normalized, displayText: formatDisplayUrl(normalized) };
     }
     case "OnlyFans": {
       const handle = stripAt(value);
@@ -390,7 +395,7 @@ export const buildContactLink = (channel, rawValue) => {
       return {
         label: channel,
         href,
-        displayText: `https://onlyfans.com/${handle}`,
+        displayText: `onlyfans.com/${handle}`,
       };
     }
     case "Recon":
@@ -399,61 +404,61 @@ export const buildContactLink = (channel, rawValue) => {
       const handle = extractReconHandle(value);
       if (handle) {
         const href = `https://recon.com/${encodeURIComponent(handle)}`;
-        return { label: "Recon", href, displayText: `https://recon.com/${handle}` };
+        return { label: "Recon", href, displayText: `recon.com/${handle}` };
       }
       const { valid, normalized } = isValidUrl(value);
       if (valid && hasAllowedHostname(normalized, ["recon.com"])) {
-        return { label: "Recon", href: normalized, displayText: normalized };
+        return { label: "Recon", href: normalized, displayText: formatDisplayUrl(normalized) };
       }
       return { label: "Recon", displayText: value };
     }
     case "Signal": {
       const { valid, normalized } = isValidUrl(value);
       if (valid && hasAllowedHostname(normalized, ["signal.me", "signal.org"])) {
-        return { label: channel, href: normalized, displayText: normalized };
+        return { label: channel, href: normalized, displayText: formatDisplayUrl(normalized) };
       }
       const normalizedPhone = normalizePhoneNumber(value);
       if (!normalizedPhone) return { label: channel, displayText: value };
       const href = `https://signal.me/#p/${encodeURIComponent(normalizedPhone)}`;
-      return { label: channel, href, displayText: `https://signal.me/#p/${normalizedPhone}` };
+      return { label: channel, href, displayText: `signal.me/#p/${normalizedPhone}` };
     }
     case "Telegram": {
       const handle = extractTelegramHandle(value);
       if (handle) {
         const href = `https://t.me/${encodeURIComponent(handle)}`;
-        return { label: channel, href, displayText: `https://t.me/${handle}` };
+        return { label: channel, href, displayText: `t.me/${handle}` };
       }
       const { valid, normalized } = isValidUrl(value);
       if (valid && hasAllowedHostname(normalized, ["t.me", "telegram.me", "telegram.dog"])) {
-        return { label: channel, href: normalized, displayText: normalized };
+        return { label: channel, href: normalized, displayText: formatDisplayUrl(normalized) };
       }
       return { label: channel, displayText: value };
     }
     case "WhatsApp": {
       const { valid, normalized } = isValidUrl(value);
       if (valid && hasAllowedHostname(normalized, ["wa.me", "whatsapp.com"])) {
-        return { label: channel, href: normalized, displayText: normalized };
+        return { label: channel, href: normalized, displayText: formatDisplayUrl(normalized) };
       }
       const normalizedPhone = normalizePhoneNumber(value);
       if (!normalizedPhone) return { label: channel, displayText: value };
       const digitsOnly = normalizedPhone.replace(/\D/g, "");
       const href = `https://wa.me/${digitsOnly}`;
-      return { label: channel, href, displayText: href };
+      return { label: channel, href, displayText: formatDisplayUrl(href) };
     }
     case "Bluesky": {
       const { valid, normalized } = isValidUrl(value);
       if (valid && hasAllowedHostname(normalized, ["bsky.app"])) {
-        return { label: channel, href: normalized, displayText: normalized };
+        return { label: channel, href: normalized, displayText: formatDisplayUrl(normalized) };
       }
       const handle = extractBlueskyHandle(value);
       if (!handle) return { label: channel, displayText: value };
       const href = `https://bsky.app/profile/${encodeURIComponent(handle)}`;
-      return { label: channel, href, displayText: `https://bsky.app/profile/${handle}` };
+      return { label: channel, href, displayText: `bsky.app/profile/${handle}` };
     }
     default: {
       const { valid, normalized } = isValidUrl(value);
       if (!valid) return { label: channel, displayText: value };
-      return { label: channel, href: normalized, displayText: normalized };
+      return { label: channel, href: normalized, displayText: formatDisplayUrl(normalized) };
     }
   }
 };

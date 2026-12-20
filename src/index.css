@@ -1172,6 +1172,9 @@ textarea {
 
 .bubble.link-bubble {
   pointer-events: auto;
+  border-color: var(--pill-active-border);
+  background: var(--pill-active-bg);
+  color: var(--pill-active-text);
 }
 
 .pin-panel .panel-icon {
@@ -1216,14 +1219,31 @@ textarea {
 
 .pin-section {
   display: grid;
-  gap: 0.35rem;
-  margin-top: 0.55rem;
+  gap: 0.45rem;
+  margin-top: 0.75rem;
+}
+
+.pin-contact-section {
+  margin-top: 0.9rem;
 }
 
 .pin-note {
   margin: 0;
   color: var(--color-text-secondary);
   line-height: 1.5;
+}
+
+.pin-interests-list {
+  margin: 0;
+  font-size: var(--subtext-size);
+  color: var(--color-text-muted);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.pin-interests-label {
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-secondary);
 }
 
 .bubble:hover {
