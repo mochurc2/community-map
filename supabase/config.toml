@@ -365,6 +365,12 @@ verify_jwt = false
 [functions.send-magic-link]
 verify_jwt = false
 
+[functions.send-moderator-email]
+verify_jwt = false
+
+[functions.receive-moderator-email]
+verify_jwt = false
+
 # [edge_runtime.secrets]
 # secret_key = "env(SECRET_VALUE)"
 
