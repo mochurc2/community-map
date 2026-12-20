@@ -225,18 +225,18 @@ async function resolveInboundContext(params: {
     }
   }
 
-  // 3 & 4. Counterparty email match (prefer matching normalized subject, fallback recent 30 days)
+  // 3. Counterparty email + matching normalized subject (never merge unrelated topics)
   if (pureFrom) {
-    const { data: candidates } = await supabaseAdmin
-      .from("moderator_emails")
-      .select("thread_id, pin_id, parent_message_id, subject, created_at")
-      .or(`to_email.ilike.${pureFrom},from_email.ilike.%${pureFrom}%`)
-      .order("created_at", { ascending: false })
-      .limit(20);
+    const normIncomingSubject = normalizeSubjectForMatch(subject);
+    if (normIncomingSubject) {
+      const { data: candidates } = await supabaseAdmin
+        .from("moderator_emails")
+        .select("thread_id, pin_id, parent_message_id, subject, created_at")
+        .or(`to_email.ilike.${pureFrom},from_email.ilike.%${pureFrom}%`)
+        .order("created_at", { ascending: false })
+        .limit(30);
 
-    if (candidates && candidates.length > 0) {
-      const normIncomingSubject = normalizeSubjectForMatch(subject);
-      if (normIncomingSubject) {
+      if (candidates && candidates.length > 0) {
         const subjectMatch = candidates.find(
           (row) => normalizeSubjectForMatch(row.subject) === normIncomingSubject
         );
@@ -247,16 +247,6 @@ async function resolveInboundContext(params: {
             parent_message_id: subjectMatch.parent_message_id,
           };
         }
-      }
-
-      const thirtyDaysAgoMs = Date.now() - 30 * 24 * 60 * 60 * 1000;
-      const latest = candidates[0];
-      if (Date.parse(latest.created_at) >= thirtyDaysAgoMs) {
-        return {
-          thread_id: latest.thread_id,
-          pin_id: latest.pin_id,
-          parent_message_id: latest.parent_message_id,
-        };
       }
     }
   }
@@ -425,7 +415,24 @@ Deno.serve(async (req) => {
   let pinId = matched?.pin_id ?? null;
   const parentMessageId = matched?.parent_message_id ?? null;
 
-  // If no existing thread matched, try linking to a pin owned by this email address
+  // If no existing thread matched, first check if the email references a specific pin edit link
+  if (!pinId && textBody) {
+    const editLinkMatch = textBody.match(
+      /\/edit-pin\?[^\s"'<>]*\bid=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+    );
+    if (editLinkMatch?.[1]) {
+      const { data: linkedPin } = await supabaseAdmin
+        .from("pins")
+        .select("id")
+        .eq("id", editLinkMatch[1])
+        .maybeSingle();
+      if (linkedPin?.id) {
+        pinId = linkedPin.id;
+      }
+    }
+  }
+
+  // Fallback: link to the most recent pin owned by this email address
   if (!pinId && pureFrom) {
     const { data: ownerSecret } = await supabaseAdmin
       .from("pin_owner_secrets")
