@@ -13,6 +13,7 @@ import PinCard from "./components/PinCard";
 import ReportPinButton from "./components/ReportPinButton";
 import FeedbackModal from "./components/FeedbackModal";
 import SubmitConfirmationModal from "./components/SubmitConfirmationModal";
+import ZoomControls from "./components/ZoomControls";
 import privacyPolicyContent from "../PrivacyPolicy.md?raw";
 import termsContent from "../ToS.md?raw";
 
@@ -79,7 +80,10 @@ function AppContent({ hasTurnstileSession = false }) {
   // MapLibre instance is kept here so the globe toggle can call setProjection on the live map.
   const mapInstanceRef = useRef(null);
   const styleLoadHandlerRef = useRef(null);
+  const zoomHandlerRef = useRef(null);
   const projectionModeRef = useRef("mercator");
+  const [canZoomIn, setCanZoomIn] = useState(true);
+  const [canZoomOut, setCanZoomOut] = useState(true);
 
   // Initialize hooks
   useViewport();
@@ -265,16 +269,30 @@ function AppContent({ hasTurnstileSession = false }) {
     projectionModeRef.current = projectionMode;
   }, [projectionMode]);
 
+  const updateZoomState = useCallback((map) => {
+    if (!map || typeof map.getZoom !== "function") return;
+    const zoom = map.getZoom();
+    const minZoom = typeof map.getMinZoom === "function" ? map.getMinZoom() : 0;
+    const maxZoom = typeof map.getMaxZoom === "function" ? map.getMaxZoom() : 22;
+    setCanZoomIn(zoom < maxZoom - 0.01);
+    setCanZoomOut(zoom > minZoom + 0.01);
+  }, []);
+
   const handleMapReady = useCallback(
     (map) => {
       const previous = mapInstanceRef.current;
       if (previous && styleLoadHandlerRef.current) {
         previous.off("style.load", styleLoadHandlerRef.current);
       }
+      if (previous && zoomHandlerRef.current) {
+        previous.off("zoom", zoomHandlerRef.current);
+        previous.off("zoomend", zoomHandlerRef.current);
+      }
 
       mapInstanceRef.current = map;
       if (!map) {
         styleLoadHandlerRef.current = null;
+        zoomHandlerRef.current = null;
         return;
       }
 
@@ -282,9 +300,27 @@ function AppContent({ hasTurnstileSession = false }) {
       styleLoadHandlerRef.current = onStyleLoad;
       map.on("style.load", onStyleLoad);
       applyProjection(projectionModeRef.current);
+
+      const onZoomChange = () => updateZoomState(map);
+      zoomHandlerRef.current = onZoomChange;
+      map.on("zoom", onZoomChange);
+      map.on("zoomend", onZoomChange);
+      updateZoomState(map);
     },
-    [applyProjection]
+    [applyProjection, updateZoomState]
   );
+
+  const handleZoomIn = useCallback(() => {
+    const map = mapInstanceRef.current;
+    if (!map || typeof map.zoomIn !== "function") return;
+    map.zoomIn({ duration: 250 });
+  }, []);
+
+  const handleZoomOut = useCallback(() => {
+    const map = mapInstanceRef.current;
+    if (!map || typeof map.zoomOut !== "function") return;
+    map.zoomOut({ duration: 250 });
+  }, []);
 
   const toggleProjectionMode = useCallback(() => {
     setProjectionMode((prev) => {
@@ -528,6 +564,13 @@ function AppContent({ hasTurnstileSession = false }) {
               onMapReady={handleMapReady}
               projection={projectionMode}
               onMapError={handleMapError}
+            />
+
+            <ZoomControls
+              onZoomIn={handleZoomIn}
+              onZoomOut={handleZoomOut}
+              canZoomIn={canZoomIn}
+              canZoomOut={canZoomOut}
             />
 
             <div className="overlay-rail">
