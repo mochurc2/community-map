@@ -858,6 +858,16 @@ textarea {
 @media (min-width: 961px) and (hover: hover) and (pointer: fine) {
   .zoom-controls {
     display: flex;
+    bottom: 18px;
+  }
+
+  .maplibregl-ctrl-bottom-right {
+    right: 82px;
+    bottom: 18px;
+  }
+
+  .maplibregl-ctrl-bottom-right .maplibregl-ctrl.maplibregl-ctrl-attrib {
+    margin: 0;
   }
 }
 
