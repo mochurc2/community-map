@@ -3,37 +3,22 @@ import PolicyModal from "./PolicyModal";
 import { useTheme } from "../context";
 import privacyPolicyContent from "../../PrivacyPolicy.md?raw";
 import termsContent from "../../ToS.md?raw";
+import {
+  TURNSTILE_SITE_KEY,
+  exchangeTurnstileToken,
+  loadTurnstileScript,
+  setRememberedDevice,
+} from "../utils/turnstileSession";
 
-const TURNSTILE_SITE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY;
-const supabaseBaseUrl = import.meta.env.VITE_SUPABASE_URL?.replace(/\/$/, "") || "";
-const SUPABASE_FUNCTION_URL = supabaseBaseUrl ? `${supabaseBaseUrl}/functions/v1/verify-turnstile` : "";
-const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || "";
-const FINGERPRINT_STORAGE_KEY = "turnstile-fingerprint-id";
-
-function getOrCreateFingerprint() {
-  if (typeof window === "undefined") return "";
-  try {
-    const stored = window.localStorage.getItem(FINGERPRINT_STORAGE_KEY);
-    if (stored) return stored;
-    const generated =
-      typeof crypto !== "undefined" && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-    window.localStorage.setItem(FINGERPRINT_STORAGE_KEY, generated);
-    return generated;
-  } catch {
-    return "";
-  }
-}
-
-function EntryGate({ onComplete }) {
+function EntryGate({ onComplete, initialError = "", canRememberDevice = true }) {
   const { mode: themeMode } = useTheme();
   const [ageConfirmed, setAgeConfirmed] = useState(false);
   const [policyConfirmed, setPolicyConfirmed] = useState(false);
-  const [error, setError] = useState("");
+  const [rememberDevice, setRememberDevice] = useState(false);
+  const [error, setError] = useState(initialError);
   const [submitting, setSubmitting] = useState(false);
   const [turnstileReady, setTurnstileReady] = useState(
-    () => typeof window !== "undefined" && Boolean(window.turnstile)
+    () => typeof window !== "undefined" && Boolean(window.turnstile),
   );
   const [policyModal, setPolicyModal] = useState(null);
   const widgetContainerRef = useRef(null);
@@ -43,37 +28,31 @@ function EntryGate({ onComplete }) {
   const missingKey = useMemo(() => !TURNSTILE_SITE_KEY, []);
 
   useEffect(() => {
-    if (turnstileReady) return;
+    if (turnstileReady) return undefined;
 
-    const existingScript = document.querySelector(
-      'script[src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"]'
-    );
-
-    const handleReady = () => setTurnstileReady(true);
-
-    if (existingScript) {
-      existingScript.addEventListener("load", handleReady);
-      return () => existingScript.removeEventListener("load", handleReady);
-    }
-
-    const script = document.createElement("script");
-    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-    script.async = true;
-    script.defer = true;
-    script.onload = handleReady;
-    script.onerror = () =>
-      setError("We couldn't load the verification widget. Please check your connection or disable blockers.");
-    document.head.appendChild(script);
+    let cancelled = false;
+    loadTurnstileScript()
+      .then(() => {
+        if (!cancelled) setTurnstileReady(true);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(
+            err?.message ||
+              "We couldn't load the verification widget. Please check your connection or disable blockers.",
+          );
+        }
+      });
 
     return () => {
-      script.removeEventListener("load", handleReady);
+      cancelled = true;
     };
   }, [turnstileReady]);
 
   useEffect(() => {
-    if (!turnstileReady || !widgetContainerRef.current || !TURNSTILE_SITE_KEY) return;
-    if (!window.turnstile) return;
-    if (widgetIdRef.current) return;
+    if (!turnstileReady || !widgetContainerRef.current || !TURNSTILE_SITE_KEY) return undefined;
+    if (!window.turnstile) return undefined;
+    if (widgetIdRef.current) return undefined;
 
     try {
       widgetIdRef.current = window.turnstile.render(widgetContainerRef.current, {
@@ -92,7 +71,11 @@ function EntryGate({ onComplete }) {
 
     return () => {
       if (widgetIdRef.current && window.turnstile) {
-        window.turnstile.remove(widgetIdRef.current);
+        try {
+          window.turnstile.remove(widgetIdRef.current);
+        } catch {
+          // Ignore cleanup errors
+        }
       }
       widgetIdRef.current = null;
     };
@@ -112,66 +95,45 @@ function EntryGate({ onComplete }) {
       setError("Please complete the Cloudflare Turnstile check.");
       return;
     }
-    if (!SUPABASE_FUNCTION_URL || !SUPABASE_ANON_KEY) {
-      setError("Missing Supabase config. Check VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.");
-      return;
-    }
 
     setSubmitting(true);
     setError("");
 
-    try {
-      const fingerprint = getOrCreateFingerprint();
-      const response = await fetch(SUPABASE_FUNCTION_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          apikey: SUPABASE_ANON_KEY,
-          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-        },
-        body: JSON.stringify({
-          token,
-          fingerprint,
-        }),
-        cache: "no-store",
-      });
-
-      const payload = await response.json().catch(() => ({}));
-
-      if (!response.ok) {
-        const message =
-          payload?.error ||
-          payload?.message ||
-          (response.status === 429
-            ? "Too many attempts. Please wait a minute before trying again."
-            : "Verification failed. Please refresh and try again.");
-        setError(message);
-        if (window.turnstile && widgetIdRef.current) {
-          window.turnstile.reset(widgetIdRef.current);
-        }
-        setToken("");
-        setSubmitting(false);
-        return;
+    const exchange = await exchangeTurnstileToken(token);
+    if (!exchange.ok) {
+      setError(exchange.error || "Verification failed. Please refresh and try again.");
+      if (window.turnstile && widgetIdRef.current) {
+        window.turnstile.reset(widgetIdRef.current);
       }
+      setToken("");
+      setSubmitting(false);
+      return;
+    }
 
-      const result = await onComplete({
-        token: payload.token,
-        expiresIn: payload.expires_in,
-        sessionId: payload.session_id,
+    let remembered = false;
+    let rememberExpiresAt = null;
+    if (canRememberDevice && rememberDevice) {
+      const rememberResult = await setRememberedDevice({
+        token: exchange.token,
+        ageConfirmed,
+        policyConfirmed,
       });
-
-      if (result?.ok === false) {
-        setError(result?.message || "Unable to start Supabase session. Please retry.");
-        if (window.turnstile && widgetIdRef.current) {
-          window.turnstile.reset(widgetIdRef.current);
-        }
-        setToken("");
-        setSubmitting(false);
-        return;
+      if (rememberResult.ok) {
+        remembered = true;
+        rememberExpiresAt = rememberResult.expiresAt;
       }
-    } catch (err) {
-      console.error("Entry gate completion failed", err);
-      setError("Something went wrong. Please try again.");
+    }
+
+    const result = await onComplete({
+      token: exchange.token,
+      expiresIn: exchange.expiresIn,
+      sessionId: exchange.sessionId,
+      remembered,
+      rememberExpiresAt,
+    });
+
+    if (result?.ok === false) {
+      setError(result?.message || "Unable to start Supabase session. Please retry.");
       if (window.turnstile && widgetIdRef.current) {
         window.turnstile.reset(widgetIdRef.current);
       }
@@ -228,6 +190,23 @@ function EntryGate({ onComplete }) {
               .
             </span>
           </label>
+
+          {canRememberDevice && (
+            <label className="checkbox-label gate-checkbox gate-checkbox-optional">
+              <input
+                type="checkbox"
+                checked={rememberDevice}
+                onChange={(e) => setRememberDevice(e.target.checked)}
+              />
+              <span>
+                Remember this private device for 30 days{" "}
+                <span className="muted">
+                  (optional &mdash; skips this screen using a secure cookie; leave unchecked on shared
+                  devices).
+                </span>
+              </span>
+            </label>
+          )}
 
           <div className="gate-turnstile">
             {missingKey ? (

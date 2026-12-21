@@ -1,5 +1,5 @@
 # Privacy Policy
-Last updated: December 12, 2026
+Last updated: December 21, 2026
 
 This Privacy Policy explains what data HairFetishMap (“the Site,” “we,” “us”) collects, how it is used, and your rights.
 
@@ -23,6 +23,7 @@ To operate the service, the Site may collect or store:
 - Optional browser location (if you grant location permission in your browser) to center the map on your region
 - Reverse-geocoding lookups via OpenStreetMap Nominatim when you select a location on the map to prefill city/state/country fields
 - Essential local browser storage (`localStorage` and `sessionStorage`) for theme preference, an anti-abuse verification identifier, and your short-lived Turnstile verification session
+- An optional, strictly functional `HttpOnly` cookie (valid for up to 30 days) **only if you check "Remember this private device"** on the entry gate. This signed cookie records only that you confirmed you are 18+ and agreed to our policies so returning visits can complete Cloudflare Turnstile silently in the background; it contains no personal data, is never used for tracking or advertising, and can be cleared anytime via **"Forget this device"** in the Info panel.
 
 Logs are retained for up to 30 days unless required to resolve abuse.
 

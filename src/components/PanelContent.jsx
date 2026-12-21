@@ -31,6 +31,8 @@ export function PanelContent({
   onOpenPolicy,
   onBrowseLatestPin,
   canBrowsePins,
+  isRememberedDevice = false,
+  onForgetDevice = null,
 }) {
   if (activePanel === "info") {
     return (
@@ -42,6 +44,8 @@ export function PanelContent({
         onOpenPolicy={onOpenPolicy}
         onBrowseLatestPin={onBrowseLatestPin}
         canBrowsePins={canBrowsePins}
+        isRememberedDevice={isRememberedDevice}
+        onForgetDevice={onForgetDevice}
       />
     );
   }

@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useFeedbackContext } from '../context/FeedbackContext';
 
 /**
@@ -22,8 +23,21 @@ export function InfoPanel({
   onOpenPolicy,
   onBrowseLatestPin,
   canBrowsePins = false,
+  isRememberedDevice = false,
+  onForgetDevice = null,
 }) {
   const { openFeedback } = useFeedbackContext();
+  const [forgettingDevice, setForgettingDevice] = useState(false);
+
+  const handleForgetDevice = async () => {
+    if (!onForgetDevice || forgettingDevice) return;
+    setForgettingDevice(true);
+    try {
+      await onForgetDevice();
+    } finally {
+      setForgettingDevice(false);
+    }
+  };
   return (
     <div className="panel-body info-panel-body">
       <div className="panel-section">
@@ -104,6 +118,25 @@ export function InfoPanel({
               </button>
             </div>
           </div>
+          {isRememberedDevice && onForgetDevice && (
+            <div className="panel-subsection">
+              <span className="eyebrow">This device</span>
+              <p className="panel-copy">
+                This device is remembered for 30 days to skip the entry screen. If you are on a
+                shared device, clear this before leaving.
+              </p>
+              <div className="panel-button-row">
+                <button
+                  type="button"
+                  className="tiny-button"
+                  onClick={handleForgetDevice}
+                  disabled={forgettingDevice}
+                >
+                  {forgettingDevice ? "Clearing..." : "Forget this device"}
+                </button>
+              </div>
+            </div>
+          )}
           <div className="panel-subsection">
             <span className="eyebrow">Need to share feedback?</span>
             <p className="panel-copy">Send a quick note to the moderators.</p>

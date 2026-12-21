@@ -72,7 +72,11 @@ const parseApprovedAtMs = (value) => {
 /**
  * Inner component that uses the feedback context
  */
-function AppContent({ hasTurnstileSession = false }) {
+function AppContent({
+  hasTurnstileSession = false,
+  isRememberedDevice = false,
+  onForgetDevice = null,
+}) {
   // UI state for selected pin and location
   const [selectedLocation, setSelectedLocation] = useState(null);
   const [selectedPin, setSelectedPin] = useState(null);
@@ -604,6 +608,8 @@ function AppContent({ hasTurnstileSession = false }) {
                     onOpenPolicy={openPolicy}
                     onBrowseLatestPin={handleBrowseLatestPin}
                     canBrowsePins={Boolean(newestApprovedPin)}
+                    isRememberedDevice={isRememberedDevice}
+                    onForgetDevice={onForgetDevice}
                   />
               </Panel>
             )}
@@ -647,6 +653,8 @@ function AppContent({ hasTurnstileSession = false }) {
                   onOpenPolicy={openPolicy}
                   onBrowseLatestPin={handleBrowseLatestPin}
                   canBrowsePins={Boolean(newestApprovedPin)}
+                  isRememberedDevice={isRememberedDevice}
+                  onForgetDevice={onForgetDevice}
                 />
               </Panel>
             )}
@@ -700,7 +708,11 @@ function AppContent({ hasTurnstileSession = false }) {
 /**
  * Main App component - wraps content with FeedbackProvider
  */
-function App({ hasTurnstileSession = false }) {
+function App({
+  hasTurnstileSession = false,
+  isRememberedDevice = false,
+  onForgetDevice = null,
+}) {
   // Early return for config error
   if (supabaseConfigError) {
     return <ConfigErrorNotice message={supabaseConfigError.message} />;
@@ -708,7 +720,11 @@ function App({ hasTurnstileSession = false }) {
 
   return (
     <FeedbackProvider>
-      <AppContent hasTurnstileSession={hasTurnstileSession} />
+      <AppContent
+        hasTurnstileSession={hasTurnstileSession}
+        isRememberedDevice={isRememberedDevice}
+        onForgetDevice={onForgetDevice}
+      />
     </FeedbackProvider>
   );
 }

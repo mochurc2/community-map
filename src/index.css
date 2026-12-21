@@ -2030,6 +2030,44 @@ textarea {
   font-size: var(--subtext-size);
 }
 
+.gate-card-compact {
+  width: min(460px, 100%);
+  display: grid;
+  gap: 0.75rem;
+}
+
+.gate-checkbox-optional {
+  padding-top: 0.25rem;
+  border-top: 1px solid var(--color-border);
+}
+
+.gate-turnstile-silent {
+  min-height: 0;
+}
+
+.gate-turnstile-silent .turnstile-container {
+  min-height: 0;
+}
+
+.gate-secondary-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  font-size: var(--subtext-size);
+}
+
+.sr-only-turnstile {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  bottom: 0;
+  right: 0;
+}
+
 .modal-header {
   display: flex;
   align-items: center;
