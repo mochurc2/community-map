@@ -1406,21 +1406,21 @@ test("resolveClusterCityLabel handles single, suburb, dual-city, regional, and f
   });
   assert.equal(dualSuburb.title, "New York area");
 
-  // 5. Multi-city broad cluster (< 50% primary) shows top two & more when concise
+  // 5. Multi-city broad cluster (< 45% primary) shows top two & more when concise
   const regional = resolveClusterCityLabel({
     denseLngLat: [-0.12, 51.5],
     pins: [
-      ...Array.from({ length: 18 }, () => makePin("London", 51.5, -0.12)),
+      ...Array.from({ length: 16 }, () => makePin("London", 51.5, -0.12)),
       ...Array.from({ length: 12 }, () => makePin("Paris", 48.86, 2.35)),
       ...Array.from({ length: 6 }, () => makePin("Amsterdam", 52.37, 4.9)),
-      ...Array.from({ length: 4 }, () => makePin("Brussels", 50.85, 4.35)),
+      ...Array.from({ length: 6 }, () => makePin("Brussels", 50.85, 4.35)),
     ],
   });
   assert.equal(regional.title, "London, Paris & more");
   assert.equal(regional.subtitle, "40 pins");
 
-  // 6. Long multi-city names fall back to "<City> + N cities"
-  const longRegional = resolveClusterCityLabel({
+  // 6. Standard two-word multi-city names fit in "<City A>, <City B> & more"
+  const sfLaRegional = resolveClusterCityLabel({
     denseLngLat: [-122.42, 37.77],
     pins: [
       ...Array.from({ length: 12 }, () => makePin("San Francisco", 37.77, -122.42)),
@@ -1429,7 +1429,29 @@ test("resolveClusterCityLabel handles single, suburb, dual-city, regional, and f
       ...Array.from({ length: 3 }, () => makePin("Phoenix", 33.45, -112.07)),
     ],
   });
-  assert.equal(longRegional.title, "San Francisco + 3 cities");
+  assert.equal(sfLaRegional.title, "San Francisco, Los Angeles & more");
+
+  // 6b. Very long combined names fall back cleanly to "<City A> area" (never "+ N cities")
+  const veryLongRegional = resolveClusterCityLabel({
+    denseLngLat: [-79.97, 32.85],
+    pins: [
+      ...Array.from({ length: 6 }, () => makePin("North Charleston", 32.85, -79.97)),
+      ...Array.from({ length: 5 }, () => makePin("Winston-Salem", 36.1, -80.24)),
+      ...Array.from({ length: 5 }, () => makePin("Greenville", 34.85, -82.39)),
+    ],
+  });
+  assert.equal(veryLongRegional.title, "North Charleston area");
+
+  // 6c. Two dominant distant cities with tiny straggler still show "<City A> & <City B>"
+  const twoPlusStraggler = resolveClusterCityLabel({
+    denseLngLat: [-73.57, 45.5],
+    pins: [
+      ...Array.from({ length: 11 }, () => makePin("Montreal", 45.5, -73.57)),
+      ...Array.from({ length: 5 }, () => makePin("Ottawa", 45.42, -75.7)),
+      makePin("Burlington", 44.48, -73.21),
+    ],
+  });
+  assert.equal(twoPlusStraggler.title, "Montreal & Ottawa");
 
   // 7. Tie-break by proximity to denseLngLat
   const tied = resolveClusterCityLabel({

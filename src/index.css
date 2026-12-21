@@ -802,7 +802,7 @@ textarea {
   -webkit-backdrop-filter: blur(8px);
   color: var(--pin-label-color);
   text-align: left;
-  max-width: 240px;
+  max-width: 280px;
   animation: pin-hover-label-enter-right 110ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 

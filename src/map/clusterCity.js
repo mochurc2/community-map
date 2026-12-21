@@ -1,8 +1,9 @@
 const DEG_TO_RAD = Math.PI / 180;
 const KM_PER_DEG_LAT = 111.32;
 const DISTINCT_CITY_MIN_DIST_KM = 45;
-const METRO_SPREAD_MAX_DIST_KM = 55;
-const MAX_COMBINED_CITY_LABEL_LEN = 28;
+const METRO_PAIR_MAX_DIST_KM = 60;
+const METRO_SPREAD_MAX_DIST_KM = 85;
+const MAX_COMBINED_CITY_LABEL_LEN = 34;
 
 const IGNORED_LOCATION_VALUES = new Set(["unknown", "n/a", "na", "none", "null", "undefined"]);
 
@@ -122,9 +123,9 @@ const collectLocationGroups = (pins, getField, refLngLat) => {
  * Uses the cluster's member pin metadata (`city`, falling back to `state_province`
  * and `country`) along with pin shares and inter-city geographic distance so:
  * - Single-city or strongly dominated clusters show the city name ("New York", "London")
- * - Nearby suburbs collapse into "<City> area" rather than listing suburb names
- * - Balanced two-city clusters show "<City A> & <City B>" when concise
- * - Broad multi-city clusters show "<City A>, <City B> & more" or "<City A> + N cities"
+ * - Nearby suburbs or primary-anchored clusters show "<City> area"
+ * - Balanced two-city clusters show "<City A> & <City B>"
+ * - Balanced multi-city clusters show "<City A>, <City B> & more" (falling back to "<City A> area")
  *
  * @param {Object} cluster - Cluster object with `pins`, `denseLngLat`, `anchorLngLat`
  * @returns {{ title: string | null, subtitle: string, text: string }}
@@ -154,6 +155,7 @@ export const resolveClusterCityLabel = (cluster) => {
     const secondary = cities[1];
     const primaryShare = primary.count / totalWithCity;
     const secondaryShare = secondary.count / totalWithCity;
+    const topTwoShare = (primary.count + secondary.count) / totalWithCity;
     const pairDistKm = approxDistanceKm(
       primary.lat,
       primary.lng,
@@ -161,24 +163,24 @@ export const resolveClusterCityLabel = (cluster) => {
       secondary.lng
     );
 
-    if (primaryShare >= 0.75) {
+    if (primaryShare >= 0.7) {
       title = primary.name;
-    } else if (cities.length === 2 && secondaryShare >= 0.25) {
-      if (pairDistKm >= DISTINCT_CITY_MIN_DIST_KM) {
-        const combined = `${primary.name} & ${secondary.name}`;
-        title =
-          combined.length <= MAX_COMBINED_CITY_LABEL_LEN
-            ? combined
-            : `${primary.name} area`;
-      } else {
-        title = `${primary.name} area`;
-      }
-    } else if (primaryShare >= 0.5) {
+    } else if (
+      pairDistKm >= DISTINCT_CITY_MIN_DIST_KM &&
+      secondaryShare >= 0.25 &&
+      (cities.length === 2 || topTwoShare >= 0.8)
+    ) {
+      const combined = `${primary.name} & ${secondary.name}`;
+      title =
+        combined.length <= MAX_COMBINED_CITY_LABEL_LEN
+          ? combined
+          : `${primary.name} area`;
+    } else if (primaryShare >= 0.45 || primary.count >= secondary.count * 1.8) {
       title = `${primary.name} area`;
     } else {
       const topCheck = cities.slice(1, Math.min(cities.length, 4));
       const allNearby =
-        pairDistKm < DISTINCT_CITY_MIN_DIST_KM &&
+        pairDistKm < METRO_PAIR_MAX_DIST_KM &&
         topCheck.every(
           (city) =>
             approxDistanceKm(primary.lat, primary.lng, city.lat, city.lng) <
@@ -192,7 +194,7 @@ export const resolveClusterCityLabel = (cluster) => {
         title =
           combined.length <= MAX_COMBINED_CITY_LABEL_LEN
             ? combined
-            : `${primary.name} + ${cities.length - 1} cities`;
+            : `${primary.name} area`;
       }
     }
   } else {
