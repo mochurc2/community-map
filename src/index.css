@@ -63,6 +63,26 @@
   --pin-circle-bg: #ffffff;
   --pin-circle-border: #d5cfc6;
   --pin-label-color: var(--color-text-primary);
+  --pin-hover-label-bg: rgba(255, 255, 255, 0.94);
+  --pin-hover-label-border: rgba(208, 215, 226, 0.95);
+  --pin-hover-label-cluster-border: rgba(37, 99, 235, 0.36);
+  --pin-hover-label-shadow:
+    0 10px 26px rgba(15, 23, 42, 0.16),
+    0 2px 6px rgba(15, 23, 42, 0.08);
+  --pin-badge-bg: #ffffff;
+  --pin-badge-bg-hover: #eff6ff;
+  --pin-badge-text: #1d4ed8;
+  --pin-badge-border: #2563eb;
+  --pin-badge-glow:
+    0 0 0 3px rgba(37, 99, 235, 0.22),
+    0 0 14px rgba(37, 99, 235, 0.45),
+    0 4px 12px rgba(37, 99, 235, 0.28),
+    inset 0 0 6px rgba(37, 99, 235, 0.14);
+  --pin-badge-glow-hover:
+    0 0 0 4px rgba(37, 99, 235, 0.3),
+    0 0 18px rgba(37, 99, 235, 0.58),
+    0 6px 16px rgba(37, 99, 235, 0.34),
+    inset 0 0 7px rgba(37, 99, 235, 0.18);
 
   --map-banner-bg: rgba(255, 255, 255, 0.96);
   --map-banner-text: #0b1021;
@@ -181,6 +201,26 @@
   --pin-circle-bg: #131b2a;
   --pin-circle-border: #2a3547;
   --pin-label-color: var(--color-text-secondary);
+  --pin-hover-label-bg: rgba(15, 23, 42, 0.92);
+  --pin-hover-label-border: rgba(47, 63, 92, 0.95);
+  --pin-hover-label-cluster-border: rgba(96, 165, 250, 0.44);
+  --pin-hover-label-shadow:
+    0 12px 28px rgba(0, 0, 0, 0.54),
+    0 2px 8px rgba(0, 0, 0, 0.36);
+  --pin-badge-bg: #131b2a;
+  --pin-badge-bg-hover: #1a2842;
+  --pin-badge-text: #dbeafe;
+  --pin-badge-border: #60a5fa;
+  --pin-badge-glow:
+    0 0 0 3px rgba(96, 165, 250, 0.28),
+    0 0 14px rgba(96, 165, 250, 0.52),
+    0 4px 14px rgba(15, 23, 42, 0.55),
+    inset 0 0 8px rgba(96, 165, 250, 0.22);
+  --pin-badge-glow-hover:
+    0 0 0 4px rgba(147, 197, 253, 0.36),
+    0 0 18px rgba(96, 165, 250, 0.68),
+    0 6px 18px rgba(15, 23, 42, 0.65),
+    inset 0 0 9px rgba(96, 165, 250, 0.3);
 
   --map-banner-bg: rgba(17, 24, 39, 0.9);
   --map-banner-text: #e2e8f0;
@@ -499,21 +539,48 @@ textarea {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  overflow: visible;
-  z-index: 4;
-  touch-action: none;
+  overflow: hidden;
+  z-index: 2;
 }
 
 .pin-node {
   position: absolute;
+  top: 0;
+  left: 0;
   width: 28px;
   height: 28px;
   border: none;
   padding: 0;
   background: none;
+  box-shadow: none;
   cursor: pointer;
   pointer-events: auto;
-  touch-action: none;
+  z-index: 1;
+  opacity: 0;
+  transform: translate3d(-9999px, -9999px, 0);
+  transition: none;
+  will-change: transform;
+  contain: layout style;
+}
+
+.pin-node.is-exiting {
+  z-index: 0;
+  pointer-events: none;
+}
+
+.pin-node.cluster-badge {
+  z-index: 2;
+}
+
+.pin-node.selected {
+  z-index: 4;
+}
+
+.pin-node:hover,
+.pin-node:focus-visible {
+  z-index: 5;
+  box-shadow: none;
+  border-color: transparent;
 }
 
 .pin-node:focus-visible {
@@ -541,13 +608,54 @@ textarea {
   align-items: center;
   justify-content: center;
   transform: translateY(var(--pin-lift, 0px));
-  transition: box-shadow 140ms ease, border-color 140ms ease, transform 140ms ease;
+  transition: box-shadow 140ms ease, border-color 140ms ease, transform 140ms ease, background-color 140ms ease;
 }
 
 .pin-node.cluster-member .pin-circle {
   box-shadow:
     0 4px 12px rgba(15, 23, 42, 0.16),
     0 0 0 1px rgba(255, 255, 255, 0.9);
+}
+
+.pin-node.cluster-badge .pin-circle {
+  background: var(--pin-badge-bg);
+  border: 2px solid var(--pin-badge-border);
+  color: var(--pin-badge-text);
+  box-shadow: var(--pin-badge-glow);
+}
+
+.pin-node.cluster-badge:hover .pin-circle,
+.pin-node.cluster-badge:focus-visible .pin-circle {
+  background: var(--pin-badge-bg-hover);
+  box-shadow: var(--pin-badge-glow-hover);
+}
+
+/* Grounded contact shadows on low-zoom Globe so pins sit on the sphere surface */
+.pin-overlay.is-globe-low .pin-node .pin-circle {
+  box-shadow:
+    0 2px 5px rgba(15, 23, 42, 0.24),
+    0 0 0 1px rgba(255, 255, 255, 0.92);
+}
+
+.pin-overlay.is-globe-low .pin-node.cluster-badge .pin-circle {
+  box-shadow:
+    0 0 0 2px rgba(37, 99, 235, 0.25),
+    0 0 10px rgba(37, 99, 235, 0.45),
+    0 2px 6px rgba(37, 99, 235, 0.28);
+}
+
+.pin-badge-count {
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pin-badge-count.compact {
+  font-size: 9.5px;
+  letter-spacing: -0.04em;
 }
 
 .pin-node.pending .pin-circle {
@@ -609,6 +717,8 @@ textarea {
 
 .pin-label {
   position: absolute;
+  top: 0;
+  left: 0;
   padding: 6px 9px;
   box-sizing: border-box;
   border-radius: 8px;
@@ -619,6 +729,11 @@ textarea {
   justify-content: center;
   gap: 2px;
   pointer-events: none;
+  opacity: 0;
+  transform: translate3d(-9999px, -9999px, 0);
+  will-change: transform;
+  contain: layout style;
+  transition: none;
   color: var(--pin-label-color);
   text-shadow:
     -1px -1px 0 var(--pin-label-halo),
@@ -636,6 +751,84 @@ textarea {
   font-size: 13px;
   line-height: 1.15;
   white-space: nowrap;
+}
+
+.pin-hover-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 10;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(-9999px, -9999px, 0);
+  will-change: transform, opacity;
+  contain: layout style;
+}
+
+@keyframes pin-hover-label-enter-right {
+  from {
+    opacity: 0;
+    transform: translateX(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes pin-hover-label-enter-left {
+  from {
+    opacity: 0;
+    transform: translateX(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+.pin-hover-label-card {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--pin-hover-label-bg);
+  border: 1px solid var(--pin-hover-label-border);
+  box-shadow: var(--pin-hover-label-shadow);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: var(--pin-label-color);
+  text-align: left;
+  max-width: 240px;
+  animation: pin-hover-label-enter-right 110ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.pin-hover-label[data-side="left"] .pin-hover-label-card {
+  align-items: flex-end;
+  text-align: right;
+  animation-name: pin-hover-label-enter-left;
+}
+
+.pin-hover-label.is-cluster .pin-hover-label-card {
+  border-color: var(--pin-hover-label-cluster-border);
+}
+
+.pin-hover-label.is-pending .pin-hover-label-card {
+  color: var(--color-text-secondary);
+}
+
+.pin-hover-label-line {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 700;
+  font-size: 13px;
+  line-height: 1.15;
 }
 
 .map-banner {
@@ -2067,6 +2260,10 @@ textarea {
   }
 
   .pin-node.is-bouncing .pin-circle {
+    animation: none !important;
+  }
+
+  .pin-hover-label-card {
     animation: none !important;
   }
 }

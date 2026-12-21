@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 
@@ -7,28 +15,22 @@ import { useTheme } from "../context";
 import {
   PIN_DIAMETER,
   PIN_RADIUS,
-  CLUSTER_COLLISION_PADDING,
-  HONEYCOMB_MAX,
-  LABEL_MAX_WIDTH,
-  LABEL_LINE_HEIGHT,
-  LABEL_HORIZONTAL_GAP,
-  LABEL_PADDING_X,
-  LABEL_PADDING_Y,
-  LABEL_MARGIN,
-  LABEL_VERTICAL_GAP,
-  ANIMATION_TIMING,
+  GLOBE_CLUSTER_MAX_ZOOM,
+  GLOBE_SPHERE_MAX_ZOOM,
 } from "../mapConstants";
+import { quantizeZoom, buildDeterministicClusters } from "../map/clustering";
+import { layoutClustersOnHexLattice } from "../map/honeycombLayout";
+import { computeDeclutteredLabels } from "../map/labelDeclutter";
+import { PinSnapTracker } from "../map/pinAnimator";
 
 const DEFAULT_EMOJI = "🙂";
 const PENDING_REVIEW_EMOJI = "❗";
-const CLUSTER_PLUS_EMOJI = "➕";
 const FEET_TO_METERS = 0.3048;
 const PENDING_RADIUS_FEET = 1500;
 const EARTH_RADIUS_METERS = 6378137;
 const CIRCLE_STEPS = 90;
 const MAP_CLICK_TARGET_ZOOM = 15.5;
 const CITY_OVERVIEW_ZOOM = 12.3;
-const CLUSTER_EDGE_DROP_ALPHA = 0.3;
 const DEFAULT_FALLBACK_CENTER = [12, 23];
 const DEFAULT_FALLBACK_ZOOM = 3.3;
 const GEOLOCATION_VIEW_ZOOM = 4.8;
@@ -36,6 +38,45 @@ const MIN_MAP_ZOOM = 2;
 const MAX_MAP_ZOOM = 17;
 const MAX_BASEMAP_SOURCE_ZOOM = 14;
 const MAX_TILE_CACHE_ZOOM_LEVELS = 8;
+const WINDOW_REFRESH_SHIFT_PX = 260;
+const VIEWPORT_MOUNT_PAD_PX = 360;
+const DRAG_THRESHOLD_PX = 5;
+const HOVER_LABEL_GAP_PX = 6;
+const HOVER_LABEL_EDGE_MARGIN_PX = 10;
+const MID_ZOOM_RECOMPUTE_DELTA = 1.45;
+const LAYOUT_ZOOM_SETTLE_DELTA = 0.015;
+const GLOBE_COS_LAT_MIN = 0.35;
+const GLOBE_MID_PAN_COS_DELTA = 0.08;
+const GLOBE_SETTLE_COS_DELTA = 0.03;
+
+const getClampedCosLat = (lat) =>
+  Math.max(GLOBE_COS_LAT_MIN, Math.cos(toRadians(Number.isFinite(lat) ? lat : 0)));
+
+const sameNodeKeyList = (a, b) => {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].key !== b[i].key) return false;
+  }
+  return true;
+};
+
+const sameLabelList = (a, b) => {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].key !== b[i].key ||
+      a[i].side !== b[i].side ||
+      a[i].offsetX !== b[i].offsetX ||
+      a[i].offsetY !== b[i].offsetY
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
+
 const LAND_BOUNDS_COORDS = [
   [-178, -60],
   [178, 82],
@@ -44,61 +85,27 @@ const LAND_BOUNDS = new maplibregl.LngLatBounds(
   LAND_BOUNDS_COORDS[0],
   LAND_BOUNDS_COORDS[1]
 );
+
 const buildDefaultCameraState = () => ({
   center: [...DEFAULT_FALLBACK_CENTER],
   zoom: DEFAULT_FALLBACK_ZOOM,
   padding: null,
 });
+
 const GEOLOCATION_TIMEOUT_MS = 4500;
 const GEOLOCATION_MAX_AGE_MS = 10 * 60 * 1000;
 const RECENT_APPROVAL_WINDOW_MS = 12 * 60 * 60 * 1000;
 const BOUNCE_INTERVAL_MS = 20000;
 const BOUNCE_DURATION_MS = 900;
-const easeOutHeavy = (t) => 1 - Math.pow(1 - t, 3);
-const easeInOut = (t) => t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
+
+const easeInOut = (t) => (t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t);
+
 const smoothDuration = (currentZoom, targetZoom) => {
   const delta = Math.abs((targetZoom || 0) - (currentZoom || 0));
-  const base = 450;
-  const perStep = 180;
-  return Math.min(1400, base + delta * perStep);
+  const base = 420;
+  const perStep = 160;
+  return Math.min(1200, base + delta * perStep);
 };
-const centerThenZoom = (map, center, targetZoom, animationFrameRef) => {
-  if (!map) return;
-  if (animationFrameRef.current) {
-    cancelAnimationFrame(animationFrameRef.current);
-    animationFrameRef.current = null;
-  }
-
-  const startCenter = map.getCenter();
-  const startZoom = map.getZoom();
-  const totalDuration = smoothDuration(startZoom, targetZoom);
-  const start = typeof performance !== "undefined" ? performance.now() : Date.now();
-
-  const step = () => {
-    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const t = Math.min(1, (now - start) / totalDuration);
-    const panT = Math.min(1, t / 0.35); // faster pan
-    const zoomT = easeInOut(t);
-    const panEase = easeOutHeavy(panT);
-
-    const nextLng = startCenter.lng + (center[0] - startCenter.lng) * panEase;
-    const nextLat = startCenter.lat + (center[1] - startCenter.lat) * panEase;
-    const nextZoom = startZoom + (targetZoom - startZoom) * zoomT;
-
-    map.jumpTo({ center: [nextLng, nextLat], zoom: nextZoom });
-
-    if (t < 1) {
-      animationFrameRef.current = requestAnimationFrame(step);
-    } else {
-      animationFrameRef.current = null;
-      map.jumpTo({ center, zoom: targetZoom });
-    }
-  };
-
-  animationFrameRef.current = requestAnimationFrame(step);
-};
-const LABEL_FONT_PRIMARY = '600 13px "Inter", "Segoe UI", system-ui, -apple-system, sans-serif';
-const LABEL_FONT_SECONDARY = '12px "Inter", "Segoe UI", system-ui, -apple-system, sans-serif';
 
 const MAP_PALETTES = {
   light: {
@@ -296,13 +303,11 @@ const applyMutedBasemapPalette = (style, palette = MAP_PALETTES.light) => {
     if (layer.id === "places_locality") {
       layer.minzoom = 4.5;
       const nextLayout = { ...(layer.layout || {}), "icon-image": "" };
-      // Remove any accidental minzoom from layout to avoid validation errors.
       if ("minzoom" in nextLayout) delete nextLayout.minzoom;
       layer.layout = nextLayout;
     }
   });
 
-  // Strip most symbols except core place + road labels to keep the map calm.
   layers.forEach((layer) => {
     if (layer.type !== "symbol") return;
     const keep =
@@ -341,22 +346,60 @@ const toRadians = (degrees) => (degrees * Math.PI) / 180;
 const toDegrees = (radians) => (radians * 180) / Math.PI;
 const clampValue = (value, min, max) => Math.max(min, Math.min(max, value));
 const clamp01 = (value) => clampValue(value, 0, 1);
+
 const lngLatToUnitVector = ({ lng, lat }) => {
   const phi = toRadians(lat);
   const lambda = toRadians(lng);
   const cosPhi = Math.cos(phi);
   return [cosPhi * Math.cos(lambda), cosPhi * Math.sin(lambda), Math.sin(phi)];
 };
-const GLOBE_VISIBILITY_THRESHOLD = 0.12;
-const visibilityAlphaOnGlobe = (centerVec, lng, lat, fadeDegrees = 8) => {
-  if (!centerVec) return 1;
-  const pointVec = lngLatToUnitVector({ lng, lat });
-  const dot = centerVec[0] * pointVec[0] + centerVec[1] * pointVec[1] + centerVec[2] * pointVec[2];
-  if (dot <= 0) return 0;
-  const fadeStartDot = Math.cos(Math.PI / 2 - toRadians(fadeDegrees));
-  if (fadeStartDot <= 0) return dot > 0 ? 1 : 0;
-  return clamp01(dot / fadeStartDot);
+
+const getGlobeHorizonMetrics = (map) => {
+  const center = map.getCenter();
+  const zoom = map.getZoom();
+  const centerVec = lngLatToUnitVector({ lng: center.lng, lat: center.lat });
+  const worldSize = 512 * Math.pow(2, zoom);
+  const cosCenterLat = Math.max(0.25, Math.cos(toRadians(center.lat)));
+  const globeRadiusPx = worldSize / (2 * Math.PI * cosCenterLat);
+  const containerH = map.getContainer?.()?.clientHeight || 800;
+  const camDist = map.transform?.cameraToCenterDistance || containerH * 1.5;
+  const horizonDot = clampValue(globeRadiusPx / (globeRadiusPx + camDist), 0.14, 0.82);
+  const globeCenterPx = map.project([center.lng, center.lat]);
+  const globeScreenRadius =
+    (camDist * globeRadiusPx) /
+    Math.sqrt(Math.max(1, camDist * (camDist + 2 * globeRadiusPx)));
+  return {
+    centerVec,
+    effectiveHorizon: Math.min(0.92, horizonDot + 0.055),
+    fadeBand: 0.18,
+    isLowZoomGlobe: zoom < GLOBE_SPHERE_MAX_ZOOM,
+    globeCenterPx,
+    globeScreenRadius,
+    globeRadiusPx,
+    camDist,
+  };
 };
+
+const computeGlobeLimb = (metrics, lng, lat) => {
+  const pointVec = lngLatToUnitVector({ lng, lat });
+  const dot =
+    metrics.centerVec[0] * pointVec[0] +
+    metrics.centerVec[1] * pointVec[1] +
+    metrics.centerVec[2] * pointVec[2];
+  if (dot <= metrics.effectiveHorizon) {
+    return { visible: false, alpha: 0, limbScale: 0.58 };
+  }
+  const fadeT = clamp01((dot - metrics.effectiveHorizon) / metrics.fadeBand);
+  const alpha = fadeT * (2 - fadeT);
+  if (!metrics.isLowZoomGlobe) {
+    return { visible: true, alpha, limbScale: 1 };
+  }
+  const persp =
+    metrics.camDist / (metrics.camDist + (1 - dot) * metrics.globeRadiusPx);
+  const limbScale = clampValue(dot * persp, 0.58, 1);
+  return { visible: true, alpha, limbScale };
+};
+
 const clampLngLatToBounds = (lng, lat, bounds = LAND_BOUNDS_COORDS) => ({
   lng: clampValue(lng, bounds?.[0]?.[0] ?? -180, bounds?.[1]?.[0] ?? 180),
   lat: clampValue(lat, bounds?.[0]?.[1] ?? -90, bounds?.[1]?.[1] ?? 90),
@@ -465,6 +508,7 @@ const renderEmojiImage = async (emoji) => {
 };
 
 const pinBounceKey = (pin) => pin?.id ?? pin?.__key ?? null;
+
 const parseApprovedAtMs = (value) => {
   if (value === null || value === undefined) return null;
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -493,137 +537,6 @@ const parseApprovedAtMs = (value) => {
   return null;
 };
 
-class UnionFind {
-  constructor(size) {
-    this.parent = Array.from({ length: size }, (_, i) => i);
-    this.rank = Array.from({ length: size }, () => 0);
-  }
-
-  find(x) {
-    if (this.parent[x] !== x) {
-      this.parent[x] = this.find(this.parent[x]);
-    }
-    return this.parent[x];
-  }
-
-  union(a, b) {
-    const rootA = this.find(a);
-    const rootB = this.find(b);
-    if (rootA === rootB) return false;
-    if (this.rank[rootA] < this.rank[rootB]) {
-      this.parent[rootA] = rootB;
-    } else if (this.rank[rootA] > this.rank[rootB]) {
-      this.parent[rootB] = rootA;
-    } else {
-      this.parent[rootB] = rootA;
-      this.rank[rootA] += 1;
-    }
-    return true;
-  }
-}
-
-const axialDirections = [
-  [1, 0],
-  [1, -1],
-  [0, -1],
-  [-1, 0],
-  [-1, 1],
-  [0, 1],
-];
-
-const generateHoneycombOffsets = (count) => {
-  const offsets = [{ dx: 0, dy: 0 }];
-  if (count === 1) return offsets;
-
-  // Compact spacing to keep pins touching without overlap.
-  const spacing = PIN_DIAMETER * 1.02 + CLUSTER_COLLISION_PADDING * 0.3;
-  const a = spacing / Math.sqrt(3);
-  let ring = 1;
-
-  while (offsets.length < count) {
-    let q = -ring;
-    let r = ring;
-    for (let side = 0; side < 6 && offsets.length < count; side += 1) {
-      const [dq, dr] = axialDirections[side];
-      for (let step = 0; step < ring && offsets.length < count; step += 1) {
-        const dx = a * Math.sqrt(3) * (q + r / 2);
-        const dy = a * 1.5 * r;
-        offsets.push({ dx, dy });
-        q += dq;
-        r += dr;
-      }
-    }
-    ring += 1;
-  }
-
-  return offsets.slice(0, count);
-};
-
-const boxesOverlap = (a, b) =>
-  !(a.maxX < b.minX || a.minX > b.maxX || a.maxY < b.minY || a.minY > b.maxY);
-
-const buildClusterKey = (items) => {
-  const ids = items.map((item) => item.__key).sort();
-  return `${ids[0]}-${items.length}-${ids[ids.length - 1]}`;
-};
-
-// Simple Hungarian/Munkres for square cost matrix
-const hungarian = (matrix) => {
-  const n = matrix.length;
-  const u = Array(n + 1).fill(0);
-  const v = Array(n + 1).fill(0);
-  const p = Array(n + 1).fill(0);
-  const way = Array(n + 1).fill(0);
-
-  for (let i = 1; i <= n; i += 1) {
-    p[0] = i;
-    let j0 = 0;
-    const minv = Array(n + 1).fill(Infinity);
-    const used = Array(n + 1).fill(false);
-    do {
-      used[j0] = true;
-      const i0 = p[j0];
-      let delta = Infinity;
-      let j1 = 0;
-      for (let j = 1; j <= n; j += 1) {
-        if (used[j]) continue;
-        const cur = matrix[i0 - 1][j - 1] - u[i0] - v[j];
-        if (cur < minv[j]) {
-          minv[j] = cur;
-          way[j] = j0;
-        }
-        if (minv[j] < delta) {
-          delta = minv[j];
-          j1 = j;
-        }
-      }
-      for (let j = 0; j <= n; j += 1) {
-        if (used[j]) {
-          u[p[j]] += delta;
-          v[j] -= delta;
-        } else {
-          minv[j] -= delta;
-        }
-      }
-      j0 = j1;
-    } while (p[j0] !== 0);
-
-    do {
-      const j1 = way[j0];
-      p[j0] = p[j1];
-      j0 = j1;
-    } while (j0 !== 0);
-  }
-
-  const assignment = Array(n).fill(-1);
-  for (let j = 1; j <= n; j += 1) {
-    if (p[j] > 0 && p[j] <= n) {
-      assignment[p[j] - 1] = j - 1;
-    }
-  }
-  return assignment;
-};
-
 const formatLabelText = (pin) => {
   if (pin.__kind === "pending") return "Pending";
   const nickname = pin.nickname?.toString().trim() || "Unknown";
@@ -634,172 +547,48 @@ const formatLabelText = (pin) => {
   return detail ? `${base}\n${detail}` : base;
 };
 
-const findDensestPoint = (points, radius = PIN_DIAMETER * 2) => {
-  if (!points || points.length === 0) return null;
-  const radiusSq = radius * radius;
-  let best = null;
-  let bestScore = -Infinity;
-
-  if (points.length <= 80) {
-    points.forEach((candidate) => {
-      let score = 0;
-      points.forEach((other) => {
-        const dx = candidate.x - other.x;
-        const dy = candidate.y - other.y;
-        const distSq = dx * dx + dy * dy;
-        if (distSq <= radiusSq) {
-          score += 1 - distSq / (radiusSq * 1.1);
-        }
-      });
-      if (score > bestScore) {
-        bestScore = score;
-        best = candidate;
-      }
-    });
-    return best;
-  }
-
-  const cellSize = Math.max(1, radius);
-  const grid = new Map();
-  points.forEach((point) => {
-    const gx = Math.floor(point.x / cellSize);
-    const gy = Math.floor(point.y / cellSize);
-    const key = `${gx}:${gy}`;
-    if (!grid.has(key)) grid.set(key, []);
-    grid.get(key).push(point);
-  });
-
-  points.forEach((candidate) => {
-    const gx = Math.floor(candidate.x / cellSize);
-    const gy = Math.floor(candidate.y / cellSize);
-    let score = 0;
-    for (let dxCell = -1; dxCell <= 1; dxCell += 1) {
-      for (let dyCell = -1; dyCell <= 1; dyCell += 1) {
-        const bucket = grid.get(`${gx + dxCell}:${gy + dyCell}`);
-        if (!bucket) continue;
-        for (let k = 0; k < bucket.length; k += 1) {
-          const other = bucket[k];
-          const dx = candidate.x - other.x;
-          const dy = candidate.y - other.y;
-          const distSq = dx * dx + dy * dy;
-          if (distSq <= radiusSq) {
-            score += 1 - distSq / (radiusSq * 1.1);
-          }
-        }
-      }
-    }
-    if (score > bestScore) {
-      bestScore = score;
-      best = candidate;
-    }
-  });
-
-  return best;
-};
-
-const measureLabel = (ctx, text) => {
-  const lines = text.split("\n");
-  let maxWidth = 0;
-  let height = 0;
-  lines.forEach((line, index) => {
-    const isPrimary = index === 0;
-    if (ctx) {
-      ctx.font = isPrimary ? LABEL_FONT_PRIMARY : LABEL_FONT_SECONDARY;
-      maxWidth = Math.max(maxWidth, Math.min(ctx.measureText(line).width, LABEL_MAX_WIDTH));
-    } else {
-      maxWidth = Math.max(maxWidth, Math.min(line.length * 7.2, LABEL_MAX_WIDTH));
-    }
-    height += LABEL_LINE_HEIGHT;
-  });
-  return {
-    width: Math.min(maxWidth + LABEL_PADDING_X * 2, LABEL_MAX_WIDTH + LABEL_PADDING_X * 2),
-    height: height + LABEL_PADDING_Y * 2,
-  };
-};
-
-const buildLabelBoxes = (candidates, obstacles, ctx, bounds) => {
-  const placed = [];
-  const cellSize = 80;
-  const grid = new Map();
-
-  const addToGrid = (box) => {
-    const startX = Math.floor(box.minX / cellSize);
-    const endX = Math.floor(box.maxX / cellSize);
-    const startY = Math.floor(box.minY / cellSize);
-    const endY = Math.floor(box.maxY / cellSize);
-    for (let gx = startX; gx <= endX; gx += 1) {
-      for (let gy = startY; gy <= endY; gy += 1) {
-        const key = `${gx}:${gy}`;
-        if (!grid.has(key)) grid.set(key, []);
-        grid.get(key).push(box);
-      }
-    }
-  };
-
-  obstacles.forEach(addToGrid);
-
-  const sorted = [...candidates].sort((a, b) => {
-    if (a.priority !== b.priority) return a.priority - b.priority;
-    return a.key.localeCompare(b.key);
-  });
-
-  sorted.forEach((candidate) => {
-    const { width, height } = measureLabel(ctx, candidate.text);
-    const centerOffset = PIN_RADIUS * 0.35;
-    const left =
-      candidate.side === "left"
-        ? candidate.x - centerOffset - LABEL_HORIZONTAL_GAP - width
-        : candidate.x + centerOffset + LABEL_HORIZONTAL_GAP;
-    const top = candidate.y - height / 2;
-    const box = {
-      key: candidate.key,
-      minX: left - LABEL_MARGIN,
-      maxX: left + width + LABEL_MARGIN,
-      minY: top - LABEL_MARGIN,
-      maxY: top + height + LABEL_MARGIN,
-      width,
-      height,
-      text: candidate.text,
-      lines: candidate.text.split("\n"),
-      anchorX: left,
-      anchorY: top,
-      category: candidate.category,
-      side: candidate.side,
-      pinKey: candidate.pinKey,
-      priority: candidate.priority,
+const getHoverLabelContent = (node) => {
+  if (!node) return null;
+  if (node.isBadge) {
+    if (!node.cityTitle) return null;
+    return {
+      primary: node.cityTitle,
+      secondary: null,
+      isCluster: true,
+      isPending: false,
     };
+  }
+  if (node.category === "pending" || node.pin?.__kind === "pending") {
+    return {
+      primary: "Pending",
+      secondary: null,
+      isCluster: false,
+      isPending: true,
+    };
+  }
+  const pin = node.pin;
+  if (!pin) return null;
+  const nickname = pin.nickname?.toString().trim() || "Unknown";
+  const gender = getGenderAbbreviation(pin.genders, pin.gender_identity);
+  const age = pin.age ? `${pin.age}` : "";
+  const detail = [age, gender].filter(Boolean).join(" · ");
+  return {
+    primary: nickname,
+    secondary: detail || null,
+    isCluster: false,
+    isPending: false,
+  };
+};
 
-    if (box.maxX < 0 || box.minX > bounds.width || box.maxY < 0 || box.minY > bounds.height) {
-      return;
-    }
+const prefersReducedMotion = () =>
+  typeof window !== "undefined" &&
+  window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
 
-    const startX = Math.floor(box.minX / cellSize);
-    const endX = Math.floor(box.maxX / cellSize);
-    const startY = Math.floor(box.minY / cellSize);
-    const endY = Math.floor(box.maxY / cellSize);
-
-    for (let gx = startX; gx <= endX; gx += 1) {
-      for (let gy = startY; gy <= endY; gy += 1) {
-        const key = `${gx}:${gy}`;
-        const bucket = grid.get(key);
-        if (!bucket) continue;
-        if (
-          bucket.some(
-            (boxB) =>
-              boxB.pinKey !== candidate.pinKey &&
-              boxesOverlap(box, boxB)
-          )
-        ) {
-          return;
-        }
-      }
-    }
-
-    addToGrid(box);
-    placed.push(box);
-  });
-
-  return placed;
+const getMapProjectionType = (map) => {
+  const info = map?.getProjection?.();
+  if (typeof info === "string") return info === "globe" ? "globe" : "mercator";
+  const name = info?.type || info?.name;
+  return name === "globe" ? "globe" : "mercator";
 };
 
 function MapView({
@@ -822,32 +611,77 @@ function MapView({
   const { mode: themeMode } = useTheme();
   const mapContainerRef = useRef(null);
   const mapRef = useRef(null);
-  const overlayRef = useRef(null);
+  const overlayElRef = useRef(null);
+  const [overlayHost, setOverlayHost] = useState(null);
   const onMapClickRef = useRef(onMapClick);
   const onPinSelectRef = useRef(onPinSelect);
   const onMapReadyRef = useRef(onMapReady);
+  const onMapErrorRef = useRef(onMapError);
   const enableAddModeRef = useRef(enableAddMode);
   const lastAddFocusLocationRef = useRef(null);
+  const lastAddFocusPaddingRef = useRef(null);
+
   const [mapLoaded, setMapLoaded] = useState(false);
   const [mapError, setMapError] = useState(null);
   const [resolvedStyle, setResolvedStyle] = useState(null);
   const [resolvedStyleKey, setResolvedStyleKey] = useState(null);
   const [styleAttemptIndex, setStyleAttemptIndex] = useState(0);
-  const [isInteracting, setIsInteracting] = useState(false);
   const loadedIconsRef = useRef(new Set());
   const loadingIconsRef = useRef(new Map());
-  const [visualNodes, setVisualNodes] = useState([]);
-  const [labelNodes, setLabelNodes] = useState([]);
+
+  // Structural overlay state: updated ONLY on zoom-bucket change, filter/pin change,
+  // viewport window shift, or exit-ghost cleanup — never every pan frame.
+  const [mountedNodes, setMountedNodes] = useState([]);
+  const [exitingNodes, setExitingNodes] = useState([]);
+  const [mountedLabels, setMountedLabels] = useState([]);
+  const [hoveredNodeKey, setHoveredNodeKey] = useState(null);
+  const [focusedNodeKey, setFocusedNodeKey] = useState(null);
+
   const [timeNow, setTimeNow] = useState(() => Date.now());
   const [viewedPinIds, setViewedPinIds] = useState(() => new Set());
   const [activeBounces, setActiveBounces] = useState(() => new Set());
+
+  // Direct-DOM zero-lag sync refs.
   const measureContextRef = useRef(null);
-  const scheduledLayoutRef = useRef(false);
-  const isMapMovingRef = useRef(false);
-  const lastGoodNodesRef = useRef([]);
-  const lastGoodLabelsRef = useRef([]);
-  const lastGoodCacheRef = useRef(new Map());
-  const pinOffsetCacheRef = useRef(new Map());
+  const clustersRef = useRef([]);
+  const allNodesRef = useRef([]);
+  const pinMembershipRef = useRef(new Map());
+  const prevSlotMapRef = useRef(null);
+  const prevVisibleKeysRef = useRef(null);
+  const mountedNodesRef = useRef([]);
+  const exitingNodesRef = useRef([]);
+  const mountedLabelsRef = useRef([]);
+  const pinElMapRef = useRef(new Map());
+  const labelElMapRef = useRef(new Map());
+  const hoverLabelElRef = useRef(null);
+  const activeHoverNodeRef = useRef(null);
+  const lastStyleCacheRef = useRef(new Map());
+  const currentZoomBucketRef = useRef(null);
+  const currentLayoutZoomRef = useRef(null);
+  const currentLayoutGlobeLatRef = useRef(null);
+  const currentProjectionForClustersRef = useRef(null);
+  const hasInitialLayoutRef = useRef(false);
+  const lastWindowCenterRef = useRef(null);
+  const snapTrackerRef = useRef(null);
+  if (!snapTrackerRef.current) {
+    snapTrackerRef.current = new PinSnapTracker();
+  }
+  const animRafRef = useRef(null);
+  const exitCleanupPendingRef = useRef(false);
+
+  // Drag-vs-click guard so dragging across a cluster pans the map cleanly.
+  const pointerDownRef = useRef({ active: false, x: 0, y: 0, dragged: false });
+
+  const isMountedRef = useRef(true);
+  const lastEasedPinIdRef = useRef(null);
+  const lastCameraRef = useRef(buildDefaultCameraState());
+  const currentStyleKeyRef = useRef(null);
+  const cameraEaseFrameRef = useRef(null);
+  const geolocationAttemptedRef = useRef(false);
+  const bounceTimersRef = useRef(new Map());
+  const bounceWaveTimeoutsRef = useRef(new Set());
+  const bounceWaveTriggeredRef = useRef(false);
+
   const mapPalette = useMemo(() => MAP_PALETTES[themeMode] || MAP_PALETTES.light, [themeMode]);
   const styleUrlMemo = useMemo(() => {
     const candidates =
@@ -856,29 +690,10 @@ function MapView({
   }, [styleAttemptIndex, themeMode]);
   const projectionName = projection === "globe" ? "globe" : "mercator";
   const projectionNameRef = useRef(projectionName);
+
   useEffect(() => {
     projectionNameRef.current = projectionName;
   }, [projectionName]);
-  const dataSignatureRef = useRef("");
-  const animationFrameRef = useRef(null);
-  const rafLayoutIdRef = useRef(null);
-  const isMountedRef = useRef(true);
-  const dataAnimationUntilRef = useRef(0);
-  const activeTouchIdsRef = useRef(new Set());
-  const cachedTouchEventsRef = useRef(new Map());
-  const forwardingMultiTouchRef = useRef(false);
-  const lastFocusedPinRef = useRef(null);
-  const prevSelectedPinIdRef = useRef(null);
-  const lastEasedPinIdRef = useRef(null);
-  const lastAddFocusPaddingRef = useRef(null);
-  const lastCameraRef = useRef(buildDefaultCameraState());
-  const currentStyleKeyRef = useRef(null);
-  const cameraEaseFrameRef = useRef(null);
-  const geolocationAttemptedRef = useRef(false);
-  const onMapErrorRef = useRef(onMapError);
-  const bounceTimersRef = useRef(new Map());
-  const bounceWaveTimeoutsRef = useRef(new Set());
-  const bounceWaveTriggeredRef = useRef(false);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -918,9 +733,7 @@ function MapView({
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
     const intervalId = window.setInterval(() => setTimeNow(Date.now()), 60000);
-    return () => {
-      window.clearInterval(intervalId);
-    };
+    return () => window.clearInterval(intervalId);
   }, []);
 
   useEffect(() => {
@@ -937,7 +750,6 @@ function MapView({
     }
 
     let cancelled = false;
-
     navigator.geolocation.getCurrentPosition(
       (position) => {
         if (cancelled) return;
@@ -1003,7 +815,6 @@ function MapView({
     })();
 
     loadingIconsRef.current.set(id, loadPromise);
-
     try {
       return await loadPromise;
     } finally {
@@ -1123,6 +934,11 @@ function MapView({
     return [...approved, ...pending];
   }, [pins, pendingPins]);
 
+  const combinedPinsRef = useRef(combinedPins);
+  useEffect(() => {
+    combinedPinsRef.current = combinedPins;
+  }, [combinedPins]);
+
   const recentApprovedPins = useMemo(() => {
     const now = timeNow;
     const viewed = viewedPinIds;
@@ -1146,6 +962,15 @@ function MapView({
     });
     return set;
   }, [recentApprovedPins]);
+
+  const recentApprovedKeySetRef = useRef(recentApprovedKeySet);
+  const selectedPinIdRef = useRef(selectedPinId);
+  useEffect(() => {
+    recentApprovedKeySetRef.current = recentApprovedKeySet;
+  }, [recentApprovedKeySet]);
+  useEffect(() => {
+    selectedPinIdRef.current = selectedPinId;
+  }, [selectedPinId]);
 
   const requestCameraEase = useCallback(
     ({ center, zoom, padding, duration, easing, force = false }) => {
@@ -1175,14 +1000,520 @@ function MapView({
     []
   );
 
-  const applyVisualNodes = useCallback((nextNodes) => {
-    setVisualNodes(nextNodes.map((node) => ({ ...node, phase: "active" })));
+  // Sync DOM element transforms directly from MapLibre's live projection + active snap offsets.
+  const syncTransformsRef = useRef(null);
+  const startAnimLoopRef = useRef(null);
+
+  const syncHoverLabel = useCallback((globeMetricsArg) => {
+    const el = hoverLabelElRef.current;
+    const node = activeHoverNodeRef.current;
+    const map = mapRef.current;
+    if (!el || !node || !map) return;
+
+    const container = map.getContainer?.();
+    const boundsWidth = container?.clientWidth || 0;
+    const boundsHeight = container?.clientHeight || 0;
+    if (boundsWidth < 10 || boundsHeight < 10) return;
+
+    const tracker = snapTrackerRef.current;
+    const live = tracker.livePositions.get(node.key);
+    let x;
+    let y;
+    let scale;
+    let opacityNum;
+
+    if (live) {
+      x = live.x;
+      y = live.y;
+      scale = live.scale;
+      opacityNum = live.opacity <= 0.08 ? 0 : live.opacity;
+    } else {
+      const [lng, lat] = node.anchorLngLat;
+      const isGlobe = getMapProjectionType(map) === "globe";
+      const globeMetrics =
+        globeMetricsArg !== undefined
+          ? globeMetricsArg
+          : isGlobe
+            ? getGlobeHorizonMetrics(map)
+            : null;
+      const limb = globeMetrics
+        ? computeGlobeLimb(globeMetrics, lng, lat)
+        : { visible: true, alpha: 1, limbScale: 1 };
+      const pt = map.project([lng, lat]);
+      if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return;
+      x = pt.x + (node.dx ?? 0) * limb.limbScale;
+      y = pt.y + (node.dy ?? 0) * limb.limbScale;
+      scale = (node.scale ?? 1) * limb.limbScale;
+      opacityNum = limb.visible && limb.alpha > 0.08 ? limb.alpha : 0;
+    }
+
+    if (opacityNum <= 0.08) {
+      el.style.opacity = "0";
+      return;
+    }
+
+    const labelWidth = el.offsetWidth;
+    const labelHeight = el.offsetHeight;
+    const pinExtent = PIN_RADIUS * scale;
+    const rightLeft = x + pinExtent + HOVER_LABEL_GAP_PX;
+    const leftLeft = x - pinExtent - HOVER_LABEL_GAP_PX - labelWidth;
+    const fitsRight = rightLeft + labelWidth <= boundsWidth - HOVER_LABEL_EDGE_MARGIN_PX;
+    const fitsLeft = leftLeft >= HOVER_LABEL_EDGE_MARGIN_PX;
+    const preferLeft = !node.isBadge && (node.dx ?? 0) < -1;
+
+    let side;
+    if (preferLeft) {
+      side = fitsLeft ? "left" : fitsRight ? "right" : x >= boundsWidth / 2 ? "left" : "right";
+    } else {
+      side = fitsRight ? "right" : fitsLeft ? "left" : x >= boundsWidth / 2 ? "left" : "right";
+    }
+
+    const minLeft = HOVER_LABEL_EDGE_MARGIN_PX;
+    const maxLeft = Math.max(minLeft, boundsWidth - labelWidth - HOVER_LABEL_EDGE_MARGIN_PX);
+    const left = clampValue(side === "left" ? leftLeft : rightLeft, minLeft, maxLeft);
+
+    const minTop = HOVER_LABEL_EDGE_MARGIN_PX;
+    const maxTop = Math.max(minTop, boundsHeight - labelHeight - HOVER_LABEL_EDGE_MARGIN_PX);
+    const top = clampValue(y - labelHeight / 2, minTop, maxTop);
+
+    if (el.dataset.side !== side) {
+      el.dataset.side = side;
+    }
+    el.style.transform = `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`;
+    el.style.opacity = opacityNum.toFixed(3);
   }, []);
 
-  const applyLabelNodes = useCallback((nextLabels) => {
-    setLabelNodes(nextLabels.map((label) => ({ ...label, phase: "active" })));
+  const syncTransforms = useCallback((nowArg) => {
+    const map = mapRef.current;
+    if (!map) return false;
+
+    const now = typeof nowArg === "number" ? nowArg : performance.now();
+    const isGlobe = getMapProjectionType(map) === "globe";
+    const globeMetrics = isGlobe ? getGlobeHorizonMetrics(map) : null;
+    if (overlayElRef.current) {
+      overlayElRef.current.classList.toggle(
+        "is-globe-low",
+        Boolean(globeMetrics?.isLowZoomGlobe)
+      );
+    }
+    const tracker = snapTrackerRef.current;
+    const pinEls = pinElMapRef.current;
+    const labelEls = labelElMapRef.current;
+    const styleCacheMap = lastStyleCacheRef.current;
+
+    let anyActive = false;
+
+    const applyNodeStyle = (node, isExiting) => {
+      const el = pinEls.get(node.key);
+      if (!el) return;
+
+      const [lng, lat] = node.anchorLngLat;
+      const limb = globeMetrics
+        ? computeGlobeLimb(globeMetrics, lng, lat)
+        : { visible: true, alpha: 1, limbScale: 1 };
+
+      const pt = map.project([lng, lat]);
+      if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return;
+
+      const snap = tracker.sample(node.key, node.scale ?? 1, now);
+      if (snap.active) anyActive = true;
+
+      const x = pt.x + (node.dx ?? 0) * limb.limbScale + snap.dx;
+      const y = pt.y + (node.dy ?? 0) * limb.limbScale + snap.dy;
+      const finalScale = snap.scale * limb.limbScale;
+      let rimFade = 1;
+      if (globeMetrics) {
+        const distFromCenter = Math.hypot(
+          x - globeMetrics.globeCenterPx.x,
+          y - globeMetrics.globeCenterPx.y
+        );
+        const rimLimit = globeMetrics.globeScreenRadius - (PIN_RADIUS * finalScale + 1);
+        rimFade = clamp01((rimLimit - distFromCenter) / 22);
+      }
+      const finalOpacity = limb.visible ? limb.alpha * rimFade * snap.opacity : 0;
+
+      if (!isExiting) {
+        tracker.recordLive(node.key, x, y, finalScale, finalOpacity);
+      }
+
+      const transform = `translate3d(${(x - PIN_RADIUS).toFixed(2)}px, ${(y - PIN_RADIUS).toFixed(2)}px, 0) scale(${finalScale.toFixed(3)})`;
+      const opacity = finalOpacity.toFixed(3);
+      const pointerEvents = !isExiting && finalOpacity > 0.08 ? "auto" : "none";
+
+      const prev = styleCacheMap.get(node.key);
+      if (!prev || prev.transform !== transform) {
+        el.style.transform = transform;
+      }
+      if (!prev || prev.opacity !== opacity) {
+        el.style.opacity = opacity;
+      }
+      if (!prev || prev.pointerEvents !== pointerEvents) {
+        el.style.pointerEvents = pointerEvents;
+      }
+      if (prev) {
+        prev.transform = transform;
+        prev.opacity = opacity;
+        prev.pointerEvents = pointerEvents;
+      } else {
+        styleCacheMap.set(node.key, { transform, opacity, pointerEvents });
+      }
+    };
+
+    const mNodes = mountedNodesRef.current;
+    for (let i = 0; i < mNodes.length; i += 1) {
+      applyNodeStyle(mNodes[i], false);
+    }
+
+    const eNodes = exitingNodesRef.current;
+    for (let i = 0; i < eNodes.length; i += 1) {
+      applyNodeStyle(eNodes[i], true);
+    }
+
+    const mLabels = mountedLabelsRef.current;
+    for (let i = 0; i < mLabels.length; i += 1) {
+      const label = mLabels[i];
+      const el = labelEls.get(label.key);
+      if (!el) continue;
+
+      const live = tracker.livePositions.get(label.pinKey);
+      let x;
+      let y;
+      let opacityNum;
+      if (live) {
+        x = live.x;
+        y = live.y;
+        opacityNum = live.opacity <= 0.08 ? 0 : live.opacity;
+      } else {
+        const [lng, lat] = label.anchorLngLat;
+        const limb = globeMetrics
+          ? computeGlobeLimb(globeMetrics, lng, lat)
+          : { visible: true, alpha: 1, limbScale: 1 };
+        const pt = map.project([lng, lat]);
+        x = pt.x + (label.pinDx ?? 0) * limb.limbScale;
+        y = pt.y + (label.pinDy ?? 0) * limb.limbScale;
+        opacityNum = limb.visible && limb.alpha > 0.08 ? limb.alpha : 0;
+      }
+
+      const transform = `translate3d(${(x + label.offsetX).toFixed(2)}px, ${(y + label.offsetY).toFixed(2)}px, 0)`;
+      const opacity = opacityNum.toFixed(3);
+      const prev = styleCacheMap.get(label.key);
+      if (!prev || prev.transform !== transform) {
+        el.style.transform = transform;
+      }
+      if (!prev || prev.opacity !== opacity) {
+        el.style.opacity = opacity;
+      }
+      if (prev) {
+        prev.transform = transform;
+        prev.opacity = opacity;
+      } else {
+        styleCacheMap.set(label.key, { transform, opacity, pointerEvents: "none" });
+      }
+    }
+
+    // Keep any active hover label glued to its hovered pin/badge on every pan/zoom/animation frame.
+    syncHoverLabel(globeMetrics);
+
+    // Prune completed exiting ghost nodes once their animation finishes.
+    if (eNodes.length > 0 && !exitCleanupPendingRef.current) {
+      const pruned = tracker.pruneExpiredExiting(eNodes, now);
+      if (pruned !== eNodes) {
+        exitCleanupPendingRef.current = true;
+        exitingNodesRef.current = pruned;
+        if (isMountedRef.current) {
+          setExitingNodes(pruned);
+        }
+      }
+    }
+
+    return anyActive;
+  }, [syncHoverLabel]);
+
+  const startAnimLoop = useCallback(() => {
+    if (animRafRef.current !== null) return;
+    const tick = () => {
+      animRafRef.current = null;
+      if (!isMountedRef.current) return;
+      const now = performance.now();
+      const stillActive = syncTransformsRef.current?.(now);
+      if (stillActive && snapTrackerRef.current.hasActiveTracks(now)) {
+        animRafRef.current = requestAnimationFrame(tick);
+      }
+    };
+    animRafRef.current = requestAnimationFrame(tick);
   }, []);
 
+  useEffect(() => {
+    syncTransformsRef.current = syncTransforms;
+    startAnimLoopRef.current = startAnimLoop;
+  }, [syncTransforms, startAnimLoop]);
+
+  const filterNodesToViewport = useCallback((nodes, map, globeMetrics, bounds) => {
+    const visibleEntries = [];
+    const mounted = [];
+    const pad = VIEWPORT_MOUNT_PAD_PX;
+    const selId = selectedPinIdRef.current;
+
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i];
+      const [lng, lat] = node.anchorLngLat;
+      let limbAlpha = 1;
+      let limbScale = 1;
+      if (globeMetrics) {
+        const limb = computeGlobeLimb(globeMetrics, lng, lat);
+        if (!limb.visible) continue;
+        limbAlpha = limb.alpha;
+        limbScale = limb.limbScale;
+      }
+      const pt = map.project([lng, lat]);
+      if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+      const x = pt.x + (node.dx ?? 0) * limbScale;
+      const y = pt.y + (node.dy ?? 0) * limbScale;
+      let rimFade = 1;
+      if (globeMetrics) {
+        const distFromCenter = Math.hypot(
+          x - globeMetrics.globeCenterPx.x,
+          y - globeMetrics.globeCenterPx.y
+        );
+        const rimLimit =
+          globeMetrics.globeScreenRadius - (PIN_RADIUS * (node.scale ?? 1) * limbScale + 1);
+        rimFade = clamp01((rimLimit - distFromCenter) / 22);
+      }
+      const isSelected = selId !== null && selId !== undefined && node.pin?.id === selId;
+      if (
+        !isSelected &&
+        (x < -pad || x > bounds.width + pad || y < -pad || y > bounds.height + pad)
+      ) {
+        continue;
+      }
+      mounted.push(node);
+      // Exclude pins near the globe horizon rim from label placement so text never hangs off-globe.
+      if (
+        (!globeMetrics || (limbAlpha >= 0.72 && rimFade >= 0.85)) &&
+        x >= -60 &&
+        x <= bounds.width + 60 &&
+        y >= -60 &&
+        y <= bounds.height + 60
+      ) {
+        visibleEntries.push({ node, x, y });
+      }
+    }
+
+    return { mounted, visibleEntries };
+  }, []);
+
+  const refreshViewportWindow = useCallback(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const container = map.getContainer?.();
+    const bounds = {
+      width: container?.clientWidth || 0,
+      height: container?.clientHeight || 0,
+    };
+    if (bounds.width < 10 || bounds.height < 10) return;
+
+    const isGlobe = getMapProjectionType(map) === "globe";
+    const globeMetrics = isGlobe ? getGlobeHorizonMetrics(map) : null;
+    const mapCenter = map.getCenter();
+    if (mapCenter) {
+      lastWindowCenterRef.current = { lng: mapCenter.lng, lat: mapCenter.lat };
+    }
+
+    const { mounted, visibleEntries } = filterNodesToViewport(
+      allNodesRef.current,
+      map,
+      globeMetrics,
+      bounds
+    );
+    const labels = computeDeclutteredLabels(visibleEntries, bounds, measureContextRef.current);
+
+    if (!sameNodeKeyList(mountedNodesRef.current, mounted)) {
+      mountedNodesRef.current = mounted;
+      setMountedNodes(mounted);
+    }
+    if (!sameLabelList(mountedLabelsRef.current, labels)) {
+      mountedLabelsRef.current = labels;
+      setMountedLabels(labels);
+    }
+  }, [filterNodesToViewport]);
+
+  const recomputeTopology = useCallback(
+    ({ animate = true, reuseClusters = false, forceBucket = null } = {}) => {
+      const map = mapRef.current;
+      if (!map) return;
+
+      const container = map.getContainer?.();
+      const bounds = {
+        width: container?.clientWidth || 0,
+        height: container?.clientHeight || 0,
+      };
+      if (bounds.width < 10 || bounds.height < 10) return;
+
+      const liveZoom = map.getZoom();
+      const projectionType = getMapProjectionType(map);
+      const nextBucket =
+        forceBucket !== null
+          ? forceBucket
+          : quantizeZoom(liveZoom, currentZoomBucketRef.current, MIN_MAP_ZOOM, MAX_MAP_ZOOM);
+
+      const projectionChanged =
+        currentProjectionForClustersRef.current !== null &&
+        currentProjectionForClustersRef.current !== projectionType;
+
+      if (combinedPinsRef.current.length === 0 || projectionChanged) {
+        prevSlotMapRef.current = null;
+        prevVisibleKeysRef.current = null;
+      }
+
+      if (
+        !reuseClusters ||
+        clustersRef.current.length === 0 ||
+        currentZoomBucketRef.current !== nextBucket ||
+        currentProjectionForClustersRef.current !== projectionType
+      ) {
+        clustersRef.current = buildDeterministicClusters(
+          combinedPinsRef.current,
+          nextBucket,
+          projectionType
+        );
+        currentZoomBucketRef.current = nextBucket;
+        currentProjectionForClustersRef.current = projectionType;
+      }
+
+      const isGlobe = projectionType === "globe";
+      const mapCenter = map.getCenter();
+      const globeCenterLat =
+        isGlobe && nextBucket < GLOBE_CLUSTER_MAX_ZOOM && mapCenter ? mapCenter.lat : null;
+
+      const useSticky = animate && hasInitialLayoutRef.current && !projectionChanged;
+      const { nodes, pinMembership, slotMap, visibleKeys } = layoutClustersOnHexLattice(
+        clustersRef.current,
+        {
+          selectedPinId: selectedPinIdRef.current,
+          recentApprovedKeySet: recentApprovedKeySetRef.current,
+          prevSlotMap: useSticky ? prevSlotMapRef.current : null,
+          prevVisibleKeys: useSticky ? prevVisibleKeysRef.current : null,
+          formatLabel: formatLabelText,
+          defaultEmoji: DEFAULT_EMOJI,
+          pendingEmoji: PENDING_REVIEW_EMOJI,
+          layoutZoom: liveZoom,
+          globeCenterLat,
+        }
+      );
+
+      currentLayoutZoomRef.current = liveZoom;
+      currentLayoutGlobeLatRef.current = globeCenterLat;
+
+      prevSlotMapRef.current = slotMap;
+      prevVisibleKeysRef.current = visibleKeys;
+
+      const prevMounted = mountedNodesRef.current;
+      allNodesRef.current = nodes;
+      pinMembershipRef.current = pinMembership;
+
+      const globeMetrics = isGlobe ? getGlobeHorizonMetrics(map) : null;
+      if (mapCenter) {
+        lastWindowCenterRef.current = { lng: mapCenter.lng, lat: mapCenter.lat };
+      }
+
+      const { mounted, visibleEntries } = filterNodesToViewport(
+        nodes,
+        map,
+        globeMetrics,
+        bounds
+      );
+      const labels = computeDeclutteredLabels(visibleEntries, bounds, measureContextRef.current);
+
+      const shouldAnimate = animate && hasInitialLayoutRef.current;
+      const now = performance.now();
+      const projectFn = (lngLat) => map.project(lngLat);
+      const { exitingNodes: newExiting } = snapTrackerRef.current.reconcile(
+        prevMounted,
+        mounted,
+        pinMembership,
+        projectFn,
+        now,
+        {
+          animate: shouldAnimate,
+          reducedMotion: prefersReducedMotion(),
+          bounds,
+        }
+      );
+
+      hasInitialLayoutRef.current = true;
+      mountedNodesRef.current = mounted;
+      mountedLabelsRef.current = labels;
+
+      // Clear stale exiting nodes only if a fresh topology transition occurred.
+      const nextExiting = shouldAnimate ? newExiting : [];
+      exitingNodesRef.current = nextExiting;
+      exitCleanupPendingRef.current = false;
+
+      // Drop stale style cache entries for keys no longer mounted.
+      const activeKeys = new Set();
+      for (let i = 0; i < mounted.length; i += 1) activeKeys.add(mounted[i].key);
+      for (let i = 0; i < nextExiting.length; i += 1) activeKeys.add(nextExiting[i].key);
+      for (let i = 0; i < labels.length; i += 1) activeKeys.add(labels[i].key);
+      lastStyleCacheRef.current.forEach((_val, k) => {
+        if (!activeKeys.has(k)) lastStyleCacheRef.current.delete(k);
+      });
+
+      setMountedNodes(mounted);
+      setExitingNodes(nextExiting);
+      setMountedLabels(labels);
+
+      if (shouldAnimate && snapTrackerRef.current.hasActiveTracks(now)) {
+        startAnimLoopRef.current?.();
+      }
+    },
+    [filterNodesToViewport]
+  );
+
+  const recomputeTopologyRef = useRef(recomputeTopology);
+  const refreshViewportWindowRef = useRef(refreshViewportWindow);
+  useEffect(() => {
+    recomputeTopologyRef.current = recomputeTopology;
+    refreshViewportWindowRef.current = refreshViewportWindow;
+  }, [recomputeTopology, refreshViewportWindow]);
+
+  const visibleStaticLabelPinKeys = useMemo(() => {
+    const keys = new Set();
+    for (let i = 0; i < mountedLabels.length; i += 1) {
+      keys.add(mountedLabels[i].pinKey);
+    }
+    return keys;
+  }, [mountedLabels]);
+
+  const activeHoverNode = useMemo(() => {
+    const targetKey = hoveredNodeKey ?? focusedNodeKey;
+    if (!targetKey) return null;
+    const node = mountedNodes.find((candidate) => candidate.key === targetKey);
+    if (!node || node.isExiting) return null;
+    if (!node.isBadge && visibleStaticLabelPinKeys.has(node.key)) return null;
+    return node;
+  }, [focusedNodeKey, hoveredNodeKey, mountedNodes, visibleStaticLabelPinKeys]);
+
+  const activeHoverContent = useMemo(
+    () => getHoverLabelContent(activeHoverNode),
+    [activeHoverNode]
+  );
+
+  // Keep active hover label synced without re-running full node transforms on hover change.
+  useLayoutEffect(() => {
+    activeHoverNodeRef.current = activeHoverNode;
+    if (activeHoverNode) {
+      syncHoverLabel();
+    }
+  }, [activeHoverNode, syncHoverLabel]);
+
+  // Synchronously position DOM elements right after React commits new mounted nodes/labels
+  // so newly rendered nodes never flash at (0, 0).
+  useLayoutEffect(() => {
+    exitCleanupPendingRef.current = false;
+    syncTransforms();
+  }, [mountedNodes, exitingNodes, mountedLabels, syncTransforms]);
+
+  // Recent approved pin bounce timers.
   const stopBounceForKey = useCallback((pinKey) => {
     const timers = bounceTimersRef.current;
     const entry = timers.get(pinKey);
@@ -1247,20 +1578,22 @@ function MapView({
 
     activeKeys.forEach((key) => {
       if (timers.has(key)) return;
-      const initialDelay = Math.random() * BOUNCE_INTERVAL_MS;
-      scheduleBounce(key, initialDelay);
+      scheduleBounce(key, Math.random() * BOUNCE_INTERVAL_MS);
     });
   }, [recentApprovedPins, scheduleBounce, stopBounceForKey]);
 
-  useEffect(() => () => {
-    bounceTimersRef.current.forEach((entry) => {
-      if (entry?.nextTimeout) clearTimeout(entry.nextTimeout);
-      if (entry?.endTimeout) clearTimeout(entry.endTimeout);
-    });
-    bounceTimersRef.current.clear();
-    bounceWaveTimeoutsRef.current.forEach((id) => clearTimeout(id));
-    bounceWaveTimeoutsRef.current.clear();
-  }, []);
+  useEffect(
+    () => () => {
+      bounceTimersRef.current.forEach((entry) => {
+        if (entry?.nextTimeout) clearTimeout(entry.nextTimeout);
+        if (entry?.endTimeout) clearTimeout(entry.endTimeout);
+      });
+      bounceTimersRef.current.clear();
+      bounceWaveTimeoutsRef.current.forEach((id) => clearTimeout(id));
+      bounceWaveTimeoutsRef.current.clear();
+    },
+    []
+  );
 
   useEffect(() => {
     if (bounceWaveTriggeredRef.current) return;
@@ -1273,642 +1606,39 @@ function MapView({
     const height = container?.clientHeight || 0;
     if (width === 0 || height === 0) return;
 
-    const recentKeySet = new Set(
-      recentApprovedPins
-        .map((pin) => pinBounceKey(pin))
-        .filter((key) => key !== null && key !== undefined)
-    );
-    if (recentKeySet.size === 0) return;
+    if (recentApprovedKeySet.size === 0) return;
+    if (mountedNodes.length === 0) return;
 
-    const candidateNodes =
-      (visualNodes.length
-        ? visualNodes
-        : lastGoodCacheRef.current.get(dataSignatureRef.current)?.nodes || [])
-        .filter((node) => node?.pin && recentKeySet.has(pinBounceKey(node.pin)))
-        .filter(
-          (node) =>
-            node.x >= -PIN_RADIUS &&
-            node.x <= width + PIN_RADIUS &&
-            node.y >= -PIN_RADIUS &&
-            node.y <= height + PIN_RADIUS
-        );
+    const candidateNodes = mountedNodes
+      .filter((node) => node?.pin && recentApprovedKeySet.has(pinBounceKey(node.pin)))
+      .map((node) => {
+        const live = snapTrackerRef.current.livePositions.get(node.key);
+        const pt = live || map.project(node.anchorLngLat);
+        return { node, x: pt.x + (live ? 0 : node.dx ?? 0), y: pt.y + (live ? 0 : node.dy ?? 0) };
+      })
+      .filter(
+        ({ x, y }) =>
+          x >= -PIN_RADIUS && x <= width + PIN_RADIUS && y >= -PIN_RADIUS && y <= height + PIN_RADIUS
+      );
 
     if (candidateNodes.length === 0) return;
 
     bounceWaveTriggeredRef.current = true;
-    const sorted = [...candidateNodes].sort((a, b) => b.x - a.x);
+    candidateNodes.sort((a, b) => b.x - a.x);
     const waveTimers = bounceWaveTimeoutsRef.current;
-    sorted.forEach((node, index) => {
+    candidateNodes.forEach(({ node }, index) => {
       const key = pinBounceKey(node.pin);
       if (key !== null && key !== undefined) {
-        const waveDelay = index * 140;
         const timerId = setTimeout(() => {
           waveTimers.delete(timerId);
           scheduleBounce(key, 0);
-        }, waveDelay);
+        }, index * 140);
         waveTimers.add(timerId);
       }
     });
-  }, [mapLoaded, visualNodes, recentApprovedPins, scheduleBounce]);
-
-
-  const computeLayout = useCallback(() => {
-    try {
-      const map = mapRef.current;
-      if (!map) return;
-      const ctx = measureContextRef.current;
-      const projectionInfo = map.getProjection?.();
-      const projectionType =
-        typeof projectionInfo === "string"
-          ? projectionInfo
-          : projectionInfo?.type || projectionInfo?.name;
-      const isGlobeProjection = projectionType === "globe";
-      const mapCenter = map.getCenter();
-      const centerVec =
-        isGlobeProjection && mapCenter
-          ? lngLatToUnitVector({ lng: mapCenter.lng, lat: mapCenter.lat })
-          : null;
-      const zoom = map.getZoom?.() ?? 0;
-      const packingScale = zoom <= 4 ? 0.9 : zoom <= 5.5 ? 0.94 : 1;
-
-      const container = map.getContainer();
-      const bounds = {
-        width: container?.clientWidth || 0,
-        height: container?.clientHeight || 0,
-      };
-      if (bounds.width < 10 || bounds.height < 10) return;
-
-      const projected = [];
-      const viewportPad = PIN_DIAMETER * 6;
-
-      combinedPins.forEach((pin) => {
-        if (typeof pin.lat !== "number" || typeof pin.lng !== "number") return;
-        const visibilityAlpha =
-          isGlobeProjection && centerVec
-            ? visibilityAlphaOnGlobe(centerVec, pin.lng, pin.lat, 18)
-            : 1;
-        if (isGlobeProjection && (visibilityAlpha <= GLOBE_VISIBILITY_THRESHOLD || visibilityAlpha < CLUSTER_EDGE_DROP_ALPHA)) return;
-        const { x, y } = map.project([pin.lng, pin.lat]);
-        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-        const isSelected = selectedPinId !== null && selectedPinId !== undefined && pin.id === selectedPinId;
-        if (
-          !isSelected &&
-          (x < -viewportPad ||
-            x > bounds.width + viewportPad ||
-            y < -viewportPad ||
-            y > bounds.height + viewportPad)
-        ) {
-          return;
-        }
-        const labelText = formatLabelText(pin);
-        projected.push({
-          ...pin,
-          __idx: projected.length,
-          x,
-          y,
-          labelText,
-          isSelected,
-          visibilityAlpha,
-        });
-      });
-
-      if (projected.length === 0) {
-        applyVisualNodes([]);
-        applyLabelNodes([]);
-        lastGoodNodesRef.current = [];
-        lastGoodLabelsRef.current = [];
-        return;
-      }
-
-      const cellSize = PIN_DIAMETER + CLUSTER_COLLISION_PADDING;
-      const grid = new Map();
-      projected.forEach((pin, index) => {
-        const gx = Math.floor(pin.x / cellSize);
-        const gy = Math.floor(pin.y / cellSize);
-        const key = `${gx}:${gy}`;
-        if (!grid.has(key)) grid.set(key, []);
-        grid.get(key).push(index);
-      });
-
-      const uf = new UnionFind(projected.length);
-
-      projected.forEach((pin, index) => {
-        const gx = Math.floor(pin.x / cellSize);
-        const gy = Math.floor(pin.y / cellSize);
-        for (let dx = -1; dx <= 1; dx += 1) {
-          for (let dy = -1; dy <= 1; dy += 1) {
-            const bucket = grid.get(`${gx + dx}:${gy + dy}`);
-            if (!bucket) continue;
-            bucket.forEach((other) => {
-              if (other === index) return;
-              const neighbor = projected[other];
-              const distSq = (pin.x - neighbor.x) ** 2 + (pin.y - neighbor.y) ** 2;
-              const collideDist = PIN_DIAMETER + CLUSTER_COLLISION_PADDING;
-              if (distSq <= collideDist * collideDist) {
-                uf.union(index, other);
-              }
-            });
-          }
-        }
-      });
-
-      const buildClusters = () => {
-        const clustersMap = new Map();
-        projected.forEach((pin, index) => {
-          const root = uf.find(index);
-          if (!clustersMap.has(root)) clustersMap.set(root, []);
-          clustersMap.get(root).push(pin);
-        });
-        return Array.from(clustersMap.entries()).map(([root, pins]) => ({ root, pins }));
-      };
-
-      const nodes = [];
-      const maxIterations = 8;
-      let iteration = 0;
-      while (iteration < maxIterations) {
-        const clusters = buildClusters();
-        nodes.length = 0;
-
-        clusters.forEach(({ root, pins: clusterPins }) => {
-          const centerX = clusterPins.reduce((sum, pin) => sum + pin.x, 0) / clusterPins.length;
-          const centerY = clusterPins.reduce((sum, pin) => sum + pin.y, 0) / clusterPins.length;
-          const centerLngLat = map.unproject([centerX, centerY]);
-          const clusterKey = buildClusterKey(clusterPins);
-          const clusterAlpha = clusterPins.reduce(
-            (max, pin) => Math.max(max, pin.visibilityAlpha ?? 1),
-            0
-          );
-
-          const cache = pinOffsetCacheRef.current;
-
-          if (clusterPins.length === 1) {
-            const pin = clusterPins[0];
-            nodes.push({
-              key: pin.__key,
-              x: pin.x,
-              y: pin.y,
-              pin,
-              icon: pin.icon || DEFAULT_EMOJI,
-              clusterSize: 1,
-              center: centerLngLat,
-              isPlus: false,
-              labelText: pin.labelText,
-              category: pin.__kind,
-              sortOrder: pin.__order ?? 0,
-              isSelected: pin.isSelected,
-              clusterRoot: root,
-              visibilityAlpha: clusterAlpha,
-            });
-            cache.set(pin.__key, { dx: 0, dy: 0, idx: 0 });
-            return;
-          }
-
-          const withAngles = clusterPins.map((pin) => ({
-            pin,
-            angle: Math.atan2(pin.y - centerY, pin.x - centerX),
-            dist: (pin.x - centerX) ** 2 + (pin.y - centerY) ** 2,
-          }));
-
-          const bounds = clusterPins.reduce(
-            (acc, pin) => ({
-              minX: Math.min(acc.minX, pin.x),
-              maxX: Math.max(acc.maxX, pin.x),
-              minY: Math.min(acc.minY, pin.y),
-              maxY: Math.max(acc.maxY, pin.y),
-            }),
-            { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity }
-          );
-          const clusterSpan = Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY);
-          const densePin = findDensestPoint(clusterPins, PIN_DIAMETER * 2.6);
-          const denseCenter = densePin ? map.unproject([densePin.x, densePin.y]) : centerLngLat;
-
-          const usingPlus = clusterPins.length > HONEYCOMB_MAX;
-          const maxVisiblePins = usingPlus ? HONEYCOMB_MAX : clusterPins.length;
-          const visiblePinCount = Math.max(
-            1,
-            Math.min(clusterPins.length - (usingPlus ? 1 : 0), maxVisiblePins)
-          );
-          const offsetPadding = usingPlus ? 1 : 0;
-          const slack = usingPlus ? 3 : 2;
-          const desiredOffsetCount = Math.max(
-            visiblePinCount + offsetPadding + slack,
-            Math.ceil((visiblePinCount + offsetPadding) * 1.12)
-          );
-          const offsetsWithIdx = generateHoneycombOffsets(desiredOffsetCount).map((off, idx) => ({
-            ...off,
-            idx,
-          }));
-          const offsetsForPins = usingPlus ? offsetsWithIdx.slice(1) : offsetsWithIdx;
-
-          if (usingPlus) {
-            nodes.push({
-              key: `${clusterKey}-plus`,
-              x: centerX,
-              y: centerY,
-              isPlus: true,
-              clusterSize: clusterPins.length,
-              center: centerLngLat,
-              focusCenter: denseCenter,
-              clusterSpan,
-              labelText: `${clusterPins.length} pins`,
-              category: "cluster",
-              sortOrder: -1,
-              clusterRoot: root,
-              visibilityAlpha: clusterAlpha,
-            });
-          }
-
-          const clusterCache = new Map();
-          const spacing = (PIN_DIAMETER * 1.02 + CLUSTER_COLLISION_PADDING * 0.3) * packingScale;
-          clusterPins.forEach((pin) => {
-            const cached = cache.get(pin.__key);
-            if (cached && cached.idx !== undefined && cached.idx >= 0) {
-              clusterCache.set(pin.__key, cached);
-            }
-          });
-
-          let availableOffsets = offsetsForPins
-            .map((off) => ({
-              ...off,
-              radius: Math.hypot(off.dx, off.dy),
-              angle: Math.atan2(off.dy, off.dx),
-              neighborCount: 0,
-            }))
-            .sort((a, b) => a.radius - b.radius || a.angle - b.angle);
-
-          if (availableOffsets.length > visiblePinCount + 6) {
-            availableOffsets = availableOffsets.slice(0, visiblePinCount + 6);
-          }
-
-          const offsetByIdx = new Map();
-          availableOffsets.forEach((off) => offsetByIdx.set(off.idx, off));
-          const occupiedOffsets = new Set(
-            clusterPins
-              .map((pin) => clusterCache.get(pin.__key)?.idx)
-              .filter((idx) => idx !== undefined && idx >= 0 && offsetByIdx.has(idx))
-          );
-          const adjacency = availableOffsets.map((off) =>
-            availableOffsets
-              .filter((other) => other.idx !== off.idx && Math.hypot(off.dx - other.dx, off.dy - other.dy) <= spacing * 1.05)
-              .map((other) => other.idx)
-          );
-
-          availableOffsets = availableOffsets.map((off, i) => ({
-            ...off,
-            neighborCount: adjacency[i]?.length || 0,
-          }));
-
-          const visiblePins = [...withAngles]
-            .sort((a, b) => a.dist - b.dist || (a.pin.__order ?? 0) - (b.pin.__order ?? 0))
-            .slice(0, visiblePinCount)
-            .sort((a, b) => a.angle - b.angle || (a.pin.__order ?? 0) - (b.pin.__order ?? 0));
-
-          const pinCount = visiblePins.length;
-
-          const maxExistingIdx = availableOffsets.reduce((m, off) => Math.max(m, off.idx), -1);
-          if (availableOffsets.length < pinCount) {
-            const target = Math.max(pinCount + 12, availableOffsets.length + 12);
-            const expanded = generateHoneycombOffsets(target + (usingPlus ? 1 : 0));
-            const expandedForPins = usingPlus ? expanded.slice(1) : expanded;
-            const extras = expandedForPins
-              .slice(availableOffsets.length)
-              .map((off, i) => ({
-                dx: off.dx,
-                dy: off.dy,
-                idx: maxExistingIdx + 1 + i,
-                radius: Math.hypot(off.dx, off.dy),
-                angle: Math.atan2(off.dy, off.dx),
-              }));
-            availableOffsets = [...availableOffsets, ...extras].sort(
-              (a, b) => a.radius - b.radius || a.angle - b.angle
-            );
-          }
-
-          const compactRadius =
-            availableOffsets[Math.min(pinCount, availableOffsets.length) - 1]?.radius || PIN_DIAMETER;
-          const relaxedRadius =
-            availableOffsets[Math.min(pinCount + 3, availableOffsets.length) - 1]?.radius || compactRadius;
-          const radiusTightening = packingScale;
-          const desiredRadius = compactRadius * 0.74 * radiusTightening || PIN_DIAMETER;
-          const radiusHardCap = (relaxedRadius + PIN_RADIUS * 0.6) * radiusTightening;
-          const preferredMaxIdx = Math.max(
-            0,
-            Math.min(availableOffsets.length - 1, pinCount + 3)
-          );
-          const cachedOwnerByIdx = new Map();
-          clusterPins.forEach((pin) => {
-            const cached = cache.get(pin.__key);
-            if (cached && cached.idx !== undefined && cached.idx >= 0) {
-              cachedOwnerByIdx.set(cached.idx, pin.__key);
-            }
-          });
-          const dim = Math.max(pinCount, availableOffsets.length);
-          const pinnedOffsets = new Map();
-
-          const costMatrix = Array.from({ length: dim }, () => Array(dim).fill(1e6));
-          visiblePins.forEach((entry, i) => {
-            const cached = cache.get(entry.pin.__key);
-            const cacheWeight = clusterPins.length <= 6 ? 0.35 : 1;
-            const desiredDx = Math.cos(entry.angle) * desiredRadius;
-            const desiredDy = Math.sin(entry.angle) * desiredRadius;
-            availableOffsets.forEach((off, j) => {
-              const owner = cachedOwnerByIdx.get(off.idx);
-              const isOwner = owner && owner === entry.pin.__key;
-              const centerAvailable = !owner && !occupiedOffsets.has(off.idx);
-              if (
-                off.idx === 0 &&
-                clusterPins.length > 1 &&
-                !isOwner &&
-                !centerAvailable &&
-                usingPlus
-              ) {
-                costMatrix[i][j] = 1e12;
-                return;
-              }
-              const angleDiff = Math.abs(off.angle - entry.angle);
-              const wrapped = Math.min(angleDiff, Math.abs(angleDiff - Math.PI * 2));
-              const distCost = (off.dx - desiredDx) ** 2 + (off.dy - desiredDy) ** 2;
-              const angleCost = off.radius < PIN_RADIUS * 0.9 ? 0 : wrapped * wrapped * 220;
-              const radiusBias =
-                off.radius <= compactRadius ? 0 : (off.radius - compactRadius) ** 2 * 0.85;
-              const overflowPenalty =
-                off.radius > radiusHardCap ? (off.radius - radiusHardCap) ** 2 * 3.4 : 0;
-              const slotPenalty = off.idx > preferredMaxIdx ? (off.idx - preferredMaxIdx) * 2600 : 0;
-              const centerBonus =
-                !usingPlus && off.idx === 0
-                  ? (clusterPins.length <= 7 ? -16000 : -2200)
-                  : 0;
-              const displacementPenalty =
-                occupiedOffsets.has(off.idx) && (!cached || cached.idx !== off.idx) ? 6000 : 0;
-              const neighborBonus = !occupiedOffsets.has(off.idx) ? -off.neighborCount * 420 : 0;
-              const ownerPenalty = owner && owner !== entry.pin.__key ? 1.2e7 : 0;
-              const lockedPenalty =
-                owner && owner !== entry.pin.__key && off.neighborCount >= 6 ? 5e8 : 0;
-              const cacheBonus =
-                cached && cached.idx !== undefined && cached.idx === off.idx ? -42000 * cacheWeight : 0;
-              const cachePenalty =
-                cached && cached.idx !== undefined && cached.idx !== off.idx ? 4800 * cacheWeight : 0;
-              costMatrix[i][j] =
-                distCost +
-                angleCost +
-                radiusBias +
-                overflowPenalty +
-                slotPenalty +
-                cacheBonus +
-                cachePenalty +
-                centerBonus +
-                displacementPenalty +
-                neighborBonus +
-                ownerPenalty +
-                lockedPenalty;
-            });
-          });
-
-          while (costMatrix.length < dim) costMatrix.push(Array(dim).fill(1e6));
-          const assignment = pinCount > 0 ? hungarian(costMatrix).slice(0, pinCount) : [];
-          assignment.forEach((offsetIdx, pinIdx) => {
-            const pin = visiblePins[pinIdx].pin;
-            const off = availableOffsets[offsetIdx] || { dx: 0, dy: 0, idx: -1 };
-            pinnedOffsets.set(pin.__key, off);
-          });
-
-          // Resolve inner "holes": empty slots with dense neighbors pull in the farthest neighbor occupant.
-          const occupancy = new Map();
-          pinnedOffsets.forEach((off, pinKey) => {
-            if (!off || off.idx === undefined || off.idx < 0) return;
-            occupancy.set(off.idx, pinKey);
-          });
-          // Gentle hole fix: single move from a sparsely connected outer pin into the densest hole.
-          const holes = availableOffsets
-            .map((off, idx) => {
-              if (occupancy.has(off.idx)) return null;
-              const neighIdxs = adjacency[idx] || [];
-              const occupiedNeighbors = neighIdxs.filter((nIdx) => occupancy.has(nIdx));
-              if (occupiedNeighbors.length < 4) return null;
-              return { off, neighbors: occupiedNeighbors };
-            })
-            .filter(Boolean)
-            .sort((a, b) => a.off.radius - b.off.radius);
-          if (holes.length > 0) {
-            const hole = holes[0];
-            const candidates = hole.neighbors
-              .map((nIdx) => {
-                const key = occupancy.get(nIdx);
-                const off = offsetByIdx.get(nIdx);
-                if (!key || !off) return null;
-                if (off.neighborCount > 3) return null; // only move sparsely connected pins
-                const cachedIdx = cache.get(key)?.idx;
-                const prefer = cachedIdx !== nIdx; // prefer moving pins not anchored by cache
-                return { nIdx, key, off, prefer };
-              })
-              .filter(Boolean)
-              .filter(({ off }) => off.radius > hole.off.radius + PIN_RADIUS * 0.05); // only pull inward
-            if (candidates.length > 0) {
-              candidates.sort((a, b) => {
-                if (a.prefer !== b.prefer) return a.prefer ? -1 : 1;
-                return b.off.radius - a.off.radius || a.key.localeCompare(b.key);
-              });
-              const best = candidates[0];
-              pinnedOffsets.set(best.key, hole.off);
-              occupancy.delete(best.nIdx);
-              occupancy.set(hole.off.idx, best.key);
-            }
-          }
-
-          // Ensure the inner-most positions are always filled so no visible gaps remain.
-          const mustFillOffsets = availableOffsets
-            .filter((off) => off.idx !== 0 || !usingPlus)
-            .slice(0, visiblePinCount);
-          mustFillOffsets.forEach((off) => {
-            if (occupancy.has(off.idx)) return;
-            let candidateKey = null;
-            let candidateOff = null;
-            pinnedOffsets.forEach((assignedOff, pinKey) => {
-              if (!assignedOff || assignedOff.idx === off.idx) return;
-              if (assignedOff.radius <= off.radius + PIN_RADIUS * 0.05) return;
-              if (!candidateOff || assignedOff.radius > candidateOff.radius) {
-                candidateKey = pinKey;
-                candidateOff = assignedOff;
-              }
-            });
-            if (candidateKey && candidateOff) {
-              pinnedOffsets.set(candidateKey, off);
-              occupancy.delete(candidateOff.idx);
-              occupancy.set(off.idx, candidateKey);
-            }
-          });
-
-          visiblePins.forEach(({ pin }) => {
-            const offset = pinnedOffsets.get(pin.__key) || { dx: 0, dy: 0, idx: -1 };
-            nodes.push({
-              key: pin.__key,
-              x: centerX + offset.dx,
-              y: centerY + offset.dy,
-              pin,
-              icon: pin.icon || DEFAULT_EMOJI,
-              clusterSize: clusterPins.length,
-              center: centerLngLat,
-              focusCenter: denseCenter,
-              clusterSpan,
-              isPlus: false,
-              labelText: pin.labelText,
-              category: pin.__kind,
-              sortOrder: pin.__order ?? 0,
-              isSelected: pin.isSelected,
-              clusterRoot: root,
-              visibilityAlpha: pin.visibilityAlpha ?? clusterAlpha,
-            });
-            cache.set(pin.__key, { dx: offset.dx, dy: offset.dy, idx: offset.idx });
-          });
-        });
-
-        const nodeGrid = new Map();
-        nodes.forEach((node, idx) => {
-          const gx = Math.floor(node.x / cellSize);
-          const gy = Math.floor(node.y / cellSize);
-          const key = `${gx}:${gy}`;
-          if (!nodeGrid.has(key)) nodeGrid.set(key, []);
-          nodeGrid.get(key).push(idx);
-        });
-
-        let merged = false;
-        nodes.forEach((node, idx) => {
-          const gx = Math.floor(node.x / cellSize);
-          const gy = Math.floor(node.y / cellSize);
-          for (let dx = -1; dx <= 1; dx += 1) {
-            for (let dy = -1; dy <= 1; dy += 1) {
-              const bucket = nodeGrid.get(`${gx + dx}:${gy + dy}`);
-              if (!bucket) continue;
-              bucket.forEach((otherIdx) => {
-                if (otherIdx === idx) return;
-                const other = nodes[otherIdx];
-                if (other.clusterRoot === node.clusterRoot) return;
-                const distSq = (node.x - other.x) ** 2 + (node.y - other.y) ** 2;
-                const collideDist = PIN_DIAMETER + CLUSTER_COLLISION_PADDING;
-                if (distSq <= collideDist * collideDist) {
-                  merged = uf.union(node.clusterRoot, other.clusterRoot) || merged;
-                }
-              });
-            }
-          }
-        });
-
-        if (!merged) break;
-        iteration += 1;
-      }
-
-      if (nodes.length === 0) {
-        const cached = lastGoodCacheRef.current.get(dataSignatureRef.current);
-        if (cached) {
-          applyVisualNodes(cached.nodes);
-          applyLabelNodes(cached.labels);
-        }
-        return;
-      }
-
-      applyVisualNodes(nodes);
-
-      const iconBoxes = nodes.map((node) => ({
-        minX: node.x - PIN_RADIUS - 2,
-        maxX: node.x + PIN_RADIUS + 2,
-        minY: node.y - PIN_RADIUS - 2,
-        maxY: node.y + PIN_RADIUS + 2,
-        pinKey: node.key,
-      }));
-
-      const labelCandidates = nodes
-        .filter(
-          (node) => Boolean(node.labelText) && !node.isPlus && node.clusterSize <= 2
-        )
-        .flatMap((node) => {
-          const basePriority =
-            (node.clusterSize > 1 ? node.clusterSize * 10 : 0) + (node.sortOrder ?? 0);
-          return [
-            {
-              key: `label-${node.key}-right`,
-              text: node.labelText,
-              x: node.x,
-              y: node.y,
-              category: node.category,
-              priority: basePriority,
-              side: "right",
-              pinKey: node.key,
-              visibilityAlpha: node.visibilityAlpha ?? 1,
-            },
-            {
-              key: `label-${node.key}-left`,
-              text: node.labelText,
-              x: node.x,
-              y: node.y,
-              category: node.category,
-              priority: basePriority + 1,
-              side: "left",
-              pinKey: node.key,
-              visibilityAlpha: node.visibilityAlpha ?? 1,
-            },
-          ];
-        });
-
-      const placedLabels = buildLabelBoxes(labelCandidates, iconBoxes, ctx, bounds);
-      const deduped = [];
-      const perPin = new Map();
-      placedLabels.forEach((label) => {
-        const existing = perPin.get(label.pinKey);
-        if (!existing || label.priority < existing.priority) {
-          perPin.set(label.pinKey, label);
-        }
-      });
-      perPin.forEach((label) => deduped.push(label));
-
-      lastGoodNodesRef.current = nodes;
-      lastGoodLabelsRef.current = deduped;
-      lastGoodCacheRef.current.set(dataSignatureRef.current, { nodes, labels: deduped });
-      if (lastGoodCacheRef.current.size > 10) {
-        const oldestKey = lastGoodCacheRef.current.keys().next().value;
-        if (oldestKey !== undefined) lastGoodCacheRef.current.delete(oldestKey);
-      }
-      applyLabelNodes(
-        deduped.map((label) => ({
-          ...label,
-          key: `label-${label.pinKey}`,
-        }))
-      );
-    } catch (error) {
-      console.error("layout error", error);
-      const cached = lastGoodCacheRef.current.get(dataSignatureRef.current);
-      if (cached) {
-        applyVisualNodes(cached.nodes);
-        applyLabelNodes(cached.labels);
-      }
-    }
-  }, [applyLabelNodes, applyVisualNodes, combinedPins, selectedPinId]);
-
-  // Coalesce layout updates via requestAnimationFrame so panning/zooming never blocks frames synchronously.
-  const scheduleLayout = useCallback(() => {
-    if (scheduledLayoutRef.current) return;
-    scheduledLayoutRef.current = true;
-    const run = () => {
-      scheduledLayoutRef.current = false;
-      rafLayoutIdRef.current = null;
-      if (!isMountedRef.current) return;
-      computeLayout();
-    };
-    if (typeof requestAnimationFrame === "function") {
-      rafLayoutIdRef.current = requestAnimationFrame(run);
-    } else {
-      Promise.resolve().then(run);
-    }
-  }, [computeLayout]);
-
-  const scheduleLayoutRef = useRef(scheduleLayout);
-  const runLayout = useCallback(() => scheduleLayoutRef.current?.(), []);
+  }, [mapLoaded, mountedNodes, recentApprovedKeySet, scheduleBounce]);
 
   useEffect(() => {
-    scheduleLayoutRef.current = scheduleLayout;
-  }, [scheduleLayout]);
-
-  useEffect(() => {
-    // Reset style attempts when theme changes so we start from the primary choice.
     setStyleAttemptIndex(0);
   }, [themeMode]);
 
@@ -1950,8 +1680,7 @@ function MapView({
                 detail = "";
               }
               const statusLabel = response.statusText || `HTTP ${response.status}`;
-              const reason = detail || statusLabel;
-              throw new Error(`Style request failed (${response.status}): ${reason}`);
+              throw new Error(`Style request failed (${response.status}): ${detail || statusLabel}`);
             }
             const baseStyle = await response.json();
             const styleClone = JSON.parse(JSON.stringify(baseStyle));
@@ -1989,27 +1718,21 @@ function MapView({
     };
 
     loadStyle();
-
     return () => {
       cancelled = true;
     };
   }, [mapPalette, setMapErrorMessage, styleAttemptIndex, styleUrlMemo, themeMode]);
 
-  // Initialize the map once; keep dependencies minimal so the instance persists.
+  // Initialize MapLibre once.
   useEffect(() => {
     if (!mapContainerRef.current || mapRef.current || !resolvedStyle) return;
-
-    if (import.meta.env.DEV) {
-      console.debug("[MapView] initializing MapLibre map once");
-    }
 
     const initialCamera = lastCameraRef.current || buildDefaultCameraState();
     const map = new maplibregl.Map({
       container: mapContainerRef.current,
       style: resolvedStyle,
       center: initialCamera.center || [...DEFAULT_FALLBACK_CENTER],
-      zoom:
-        typeof initialCamera.zoom === "number" ? initialCamera.zoom : DEFAULT_FALLBACK_ZOOM,
+      zoom: typeof initialCamera.zoom === "number" ? initialCamera.zoom : DEFAULT_FALLBACK_ZOOM,
       padding: initialCamera.padding || undefined,
       minZoom: MIN_MAP_ZOOM,
       maxZoom: MAX_MAP_ZOOM,
@@ -2022,9 +1745,105 @@ function MapView({
     });
 
     map.setMaxBounds(LAND_BOUNDS);
-
     mapRef.current = map;
     onMapReadyRef.current?.(map);
+
+    const recordCamera = () => {
+      const center = map.getCenter();
+      const padding = map.getPadding?.();
+      lastCameraRef.current = {
+        center: [center.lng, center.lat],
+        zoom: map.getZoom(),
+        padding: padding || null,
+      };
+    };
+
+    const handleMoveOrZoom = () => {
+      const liveZoom = map.getZoom();
+      const nextBucket = quantizeZoom(
+        liveZoom,
+        currentZoomBucketRef.current,
+        MIN_MAP_ZOOM,
+        MAX_MAP_ZOOM
+      );
+      const currCenter = map.getCenter();
+      const needsGlobeLatRefresh =
+        getMapProjectionType(map) === "globe" &&
+        nextBucket < GLOBE_CLUSTER_MAX_ZOOM &&
+        currentZoomBucketRef.current === nextBucket &&
+        currCenter &&
+        currentLayoutGlobeLatRef.current !== null &&
+        Math.abs(getClampedCosLat(currCenter.lat) - getClampedCosLat(currentLayoutGlobeLatRef.current)) >=
+          GLOBE_MID_PAN_COS_DELTA;
+
+      if (
+        (currentLayoutZoomRef.current !== null &&
+          Math.abs(liveZoom - currentLayoutZoomRef.current) >= MID_ZOOM_RECOMPUTE_DELTA) ||
+        needsGlobeLatRefresh
+      ) {
+        recomputeTopologyRef.current?.({
+          animate: true,
+          reuseClusters: nextBucket === currentZoomBucketRef.current,
+          forceBucket: nextBucket,
+        });
+      } else if (lastWindowCenterRef.current && currCenter) {
+        const prevPx = map.project([lastWindowCenterRef.current.lng, lastWindowCenterRef.current.lat]);
+        const currPx = map.project([currCenter.lng, currCenter.lat]);
+        if (Math.hypot(currPx.x - prevPx.x, currPx.y - prevPx.y) >= WINDOW_REFRESH_SHIFT_PX) {
+          refreshViewportWindowRef.current?.();
+        }
+      }
+      syncTransformsRef.current?.();
+    };
+
+    const handleMoveEnd = () => {
+      recordCamera();
+      const liveZoom = map.getZoom();
+      const nextBucket = quantizeZoom(
+        liveZoom,
+        currentZoomBucketRef.current,
+        MIN_MAP_ZOOM,
+        MAX_MAP_ZOOM
+      );
+      const currCenter = map.getCenter();
+      const needsGlobeLatSettle =
+        getMapProjectionType(map) === "globe" &&
+        nextBucket < GLOBE_CLUSTER_MAX_ZOOM &&
+        currCenter &&
+        (currentLayoutGlobeLatRef.current === null ||
+          Math.abs(getClampedCosLat(currCenter.lat) - getClampedCosLat(currentLayoutGlobeLatRef.current)) >=
+            GLOBE_SETTLE_COS_DELTA);
+
+      if (nextBucket !== currentZoomBucketRef.current) {
+        recomputeTopologyRef.current?.({ animate: true, forceBucket: nextBucket });
+      } else if (
+        currentLayoutZoomRef.current === null ||
+        Math.abs(liveZoom - currentLayoutZoomRef.current) >= LAYOUT_ZOOM_SETTLE_DELTA ||
+        needsGlobeLatSettle
+      ) {
+        recomputeTopologyRef.current?.({
+          animate: true,
+          reuseClusters: true,
+          forceBucket: currentZoomBucketRef.current,
+        });
+      } else {
+        refreshViewportWindowRef.current?.();
+      }
+      syncTransformsRef.current?.();
+    };
+
+    const handleResize = () => {
+      refreshViewportWindowRef.current?.();
+      syncTransformsRef.current?.();
+    };
+
+    const handleProjectionTransition = () => {
+      const projType = getMapProjectionType(map);
+      if (projType !== currentProjectionForClustersRef.current) {
+        recomputeTopologyRef.current?.({ animate: false });
+      }
+      syncTransformsRef.current?.();
+    };
 
     map.on("load", async () => {
       try {
@@ -2035,82 +1854,34 @@ function MapView({
         return;
       }
       currentStyleKeyRef.current = styleUrlMemo ? `${styleUrlMemo}|${themeMode}` : "inline";
+      setOverlayHost(map.getCanvasContainer());
       setMapLoaded(true);
       setMapErrorMessage(null);
-      runLayout();
+      recomputeTopologyRef.current?.({ animate: false });
+      syncTransformsRef.current?.();
     });
 
     map.on("error", (evt) => {
       if (import.meta.env.DEV) console.error("[MapView] maplibre error event", evt?.error || evt);
-      const message = evt?.error?.message || "Map could not load";
-      setMapErrorMessage(message);
+      setMapErrorMessage(evt?.error?.message || "Map could not load");
     });
 
-    map.on("movestart", () => {
-      isMapMovingRef.current = true;
-      setIsInteracting(true);
-    });
-
-    const cancelCenterThenZoom = () => {
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
-        animationFrameRef.current = null;
-      }
-    };
-
-    map.on("dragstart", cancelCenterThenZoom);
-    map.on("wheel", cancelCenterThenZoom);
-
-    const recordCamera = () => {
-      const center = map.getCenter();
-      const padding = map.getPadding && map.getPadding();
-      lastCameraRef.current = {
-        center: [center.lng, center.lat],
-        zoom: map.getZoom(),
-        padding: padding || null,
-      };
-    };
-
-    map.on("moveend", () => {
-      isMapMovingRef.current = false;
-      setIsInteracting(false);
-      recordCamera();
-      runLayout();
-    });
-
-    map.on("zoomstart", () => {
-      cancelCenterThenZoom();
-      isMapMovingRef.current = true;
-      setIsInteracting(true);
-    });
-
-    map.on("zoomend", () => {
-      isMapMovingRef.current = false;
-      setIsInteracting(false);
-      recordCamera();
-      runLayout();
-    });
-
-    map.on("idle", () => {
-      isMapMovingRef.current = false;
-      setIsInteracting(false);
-      recordCamera();
-      runLayout();
-    });
-    map.on("resize", runLayout);
+    map.on("move", handleMoveOrZoom);
+    map.on("moveend", handleMoveEnd);
+    map.on("resize", handleResize);
+    map.on("projectiontransition", handleProjectionTransition);
 
     map.on("click", (e) => {
       if (!enableAddModeRef.current) return;
+      if (e.originalEvent?.target?.closest?.(".pin-node")) return;
       if (onMapClickRef.current) {
         onMapClickRef.current(e.lngLat);
       }
     });
   }, [
     resolvedStyle,
-    ensureEmojiImage,
     installCustomLayers,
     projectionName,
-    runLayout,
     setMapErrorMessage,
     styleUrlMemo,
     themeMode,
@@ -2136,13 +1907,13 @@ function MapView({
       installCustomLayers(map).then(() => {
         currentStyleKeyRef.current = targetKey;
         setMapLoaded(true);
-        scheduleLayoutRef.current?.();
+        recomputeTopologyRef.current?.({ animate: false });
+        syncTransformsRef.current?.();
       });
     };
 
     map.once("style.load", handleStyleLoad);
-    const nextStyle = JSON.parse(JSON.stringify(resolvedStyle));
-    map.setStyle(nextStyle, { diff: false });
+    map.setStyle(JSON.parse(JSON.stringify(resolvedStyle)), { diff: false });
 
     return () => {
       map.off("style.load", handleStyleLoad);
@@ -2153,14 +1924,13 @@ function MapView({
     const map = mapRef.current;
     if (!map || !mapLoaded || typeof map.setProjection !== "function") return undefined;
     const target = projectionName;
-    const current = map.getProjection?.();
-    const currentType = typeof current === "string" ? current : current?.type || current?.name;
-    if (currentType === target) return undefined;
+    if (getMapProjectionType(map) === target) return undefined;
 
     const apply = () => {
       try {
         map.setProjection({ type: target, name: target });
-        scheduleLayoutRef.current?.();
+        recomputeTopologyRef.current?.({ animate: false });
+        syncTransformsRef.current?.();
       } catch (err) {
         console.error("[MapView] setProjection failed", err);
       }
@@ -2179,322 +1949,48 @@ function MapView({
 
   useEffect(
     () => () => {
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
-        animationFrameRef.current = null;
-      }
       if (cameraEaseFrameRef.current) {
         cancelAnimationFrame(cameraEaseFrameRef.current);
         cameraEaseFrameRef.current = null;
       }
-      if (rafLayoutIdRef.current) {
-        cancelAnimationFrame(rafLayoutIdRef.current);
-        rafLayoutIdRef.current = null;
+      if (animRafRef.current !== null) {
+        cancelAnimationFrame(animRafRef.current);
+        animRafRef.current = null;
       }
       if (mapRef.current) {
         mapRef.current.remove();
         mapRef.current = null;
       }
       onMapReadyRef.current?.(null);
-      setMapLoaded(false);
     },
     []
   );
 
+  // Recompute clusters/layout when pins or filters change.
   useEffect(() => {
-    const signature = `${combinedPins.length}:${combinedPins
-      .map((p) => p.__key)
-      .sort()
-      .join("|")}`;
-    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-    if (signature !== dataSignatureRef.current) {
-      dataAnimationUntilRef.current = now + 650;
-    }
-    dataSignatureRef.current = signature;
-    scheduledLayoutRef.current = false;
-    computeLayout();
-  }, [combinedPins, computeLayout]);
+    if (!mapLoaded || !mapRef.current) return;
+    recomputeTopology({ animate: hasInitialLayoutRef.current });
+  }, [combinedPins, mapLoaded, recomputeTopology]);
 
+  // If the selected pin is hidden inside a "+N" badge at the current zoom, re-run layout
+  // (reusing existing clusters) so it immediately surfaces.
   useEffect(() => {
-    scheduledLayoutRef.current = false;
-    computeLayout();
-  }, [computeLayout, selectedPinId]);
+    if (!mapLoaded || !mapRef.current) return;
+    if (selectedPinId === null || selectedPinId === undefined) return;
+    const isVisible = allNodesRef.current.some((node) => node.pin?.id === selectedPinId);
+    if (isVisible) return;
+    const existsInData = combinedPins.some((pin) => pin.id === selectedPinId);
+    if (!existsInData) return;
+    recomputeTopology({ animate: true, reuseClusters: true });
+  }, [selectedPinId, combinedPins, mapLoaded, recomputeTopology]);
 
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !mapLoaded) return undefined;
-    const handleMove = () => scheduleLayout();
-    const handleZoom = () => scheduleLayout();
-    map.on("move", handleMove);
-    map.on("zoom", handleZoom);
-    return () => {
-      map.off("move", handleMove);
-      map.off("zoom", handleZoom);
-    };
-  }, [mapLoaded, scheduleLayout]);
-
-  useEffect(() => {
-    // Forward multi-touch gestures and wheel zoom from pin overlay buttons to the map canvas.
-    const overlayEl = overlayRef.current;
-    const map = mapRef.current;
-    const canvas = map?.getCanvas?.();
-    const activeTouchIds = activeTouchIdsRef.current;
-    const cachedTouchEvents = cachedTouchEventsRef.current;
-    if (!overlayEl || !map || !canvas) return undefined;
-
-    const listenerOptions = { passive: false };
-    const usePointerEvents = typeof PointerEvent !== "undefined";
-
-    const handleWheel = (event) => {
-      if (!canvas) return;
-      event.preventDefault();
-      const wheel = new WheelEvent("wheel", {
-        deltaX: event.deltaX,
-        deltaY: event.deltaY,
-        deltaZ: event.deltaZ,
-        deltaMode: event.deltaMode,
-        clientX: event.clientX,
-        clientY: event.clientY,
-        screenX: event.screenX,
-        screenY: event.screenY,
-        ctrlKey: event.ctrlKey,
-        altKey: event.altKey,
-        shiftKey: event.shiftKey,
-        metaKey: event.metaKey,
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-      });
-      canvas.dispatchEvent(wheel);
-    };
-
-    overlayEl.addEventListener("wheel", handleWheel, listenerOptions);
-
-    if (usePointerEvents) {
-      const forwardPointerEvent = (sourceEvent, typeOverride) => {
-        const eventType = typeOverride || sourceEvent.type;
-        const clone = new PointerEvent(eventType, {
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-          pointerId: sourceEvent.pointerId,
-          pointerType: sourceEvent.pointerType,
-          clientX: sourceEvent.clientX,
-          clientY: sourceEvent.clientY,
-          screenX: sourceEvent.screenX,
-          screenY: sourceEvent.screenY,
-          buttons: sourceEvent.buttons,
-          ctrlKey: sourceEvent.ctrlKey,
-          shiftKey: sourceEvent.shiftKey,
-          altKey: sourceEvent.altKey,
-          metaKey: sourceEvent.metaKey,
-          width: sourceEvent.width,
-          height: sourceEvent.height,
-          pressure: sourceEvent.pressure,
-          tangentialPressure: sourceEvent.tangentialPressure || 0,
-          tiltX: sourceEvent.tiltX || 0,
-          tiltY: sourceEvent.tiltY || 0,
-          twist: sourceEvent.twist || 0,
-          isPrimary: sourceEvent.isPrimary,
-        });
-        canvas.dispatchEvent(clone);
-      };
-
-      const handlePointerDown = (event) => {
-        if (event.pointerType !== "touch") return;
-
-        if (activeTouchIds.size === 0) {
-          forwardingMultiTouchRef.current = false;
-          cachedTouchEvents.clear();
-        }
-
-        activeTouchIds.add(event.pointerId);
-        cachedTouchEvents.set(event.pointerId, event);
-        if (forwardingMultiTouchRef.current || activeTouchIds.size >= 2) {
-          forwardingMultiTouchRef.current = true;
-          event.preventDefault();
-          if (activeTouchIds.size === 2 && cachedTouchEvents.size >= 2) {
-            cachedTouchEvents.forEach((cachedEvent) => {
-              forwardPointerEvent(cachedEvent, "pointerdown");
-            });
-          } else {
-            forwardPointerEvent(event, "pointerdown");
-          }
-        }
-      };
-
-      const handlePointerMove = (event) => {
-        if (event.pointerType !== "touch") return;
-        if (!forwardingMultiTouchRef.current) return;
-        cachedTouchEvents.set(event.pointerId, event);
-        event.preventDefault();
-        forwardPointerEvent(event, "pointermove");
-      };
-
-      const handlePointerEnd = (event) => {
-        if (event.pointerType !== "touch") return;
-        if (forwardingMultiTouchRef.current) {
-          event.preventDefault();
-          forwardPointerEvent(event, event.type);
-        }
-        activeTouchIds.delete(event.pointerId);
-        cachedTouchEvents.delete(event.pointerId);
-        if (activeTouchIds.size < 2) {
-          forwardingMultiTouchRef.current = false;
-        }
-      };
-
-      overlayEl.addEventListener("pointerdown", handlePointerDown, listenerOptions);
-      overlayEl.addEventListener("pointermove", handlePointerMove, listenerOptions);
-      overlayEl.addEventListener("pointerup", handlePointerEnd, listenerOptions);
-      overlayEl.addEventListener("pointercancel", handlePointerEnd, listenerOptions);
-      window.addEventListener("pointerup", handlePointerEnd, listenerOptions);
-      window.addEventListener("pointercancel", handlePointerEnd, listenerOptions);
-
-      return () => {
-        overlayEl.removeEventListener("wheel", handleWheel, listenerOptions);
-        overlayEl.removeEventListener("pointerdown", handlePointerDown, listenerOptions);
-        overlayEl.removeEventListener("pointermove", handlePointerMove, listenerOptions);
-        overlayEl.removeEventListener("pointerup", handlePointerEnd, listenerOptions);
-        overlayEl.removeEventListener("pointercancel", handlePointerEnd, listenerOptions);
-        window.removeEventListener("pointerup", handlePointerEnd, listenerOptions);
-        window.removeEventListener("pointercancel", handlePointerEnd, listenerOptions);
-        forwardingMultiTouchRef.current = false;
-        activeTouchIds.clear();
-        cachedTouchEvents.clear();
-      };
-    }
-
-    const cloneTouches = (touchList) => {
-      if (!touchList || typeof Touch === "undefined") return [];
-      return Array.from(touchList).map(
-        (touch) =>
-          new Touch({
-            identifier: touch.identifier,
-            target: canvas,
-            clientX: touch.clientX,
-            clientY: touch.clientY,
-            screenX: touch.screenX,
-            screenY: touch.screenY,
-            pageX: touch.pageX,
-            pageY: touch.pageY,
-            radiusX: touch.radiusX,
-            radiusY: touch.radiusY,
-            rotationAngle: touch.rotationAngle,
-            force: touch.force,
-          })
-      );
-    };
-
-    const forwardTouchEvent = (type, sourceEvent) => {
-      if (typeof TouchEvent === "undefined") return;
-      const touches = cloneTouches(sourceEvent.touches);
-      const changedTouches = cloneTouches(sourceEvent.changedTouches);
-      const cloned = new TouchEvent(type, {
-        touches,
-        targetTouches: touches,
-        changedTouches,
-        ctrlKey: sourceEvent.ctrlKey,
-        shiftKey: sourceEvent.shiftKey,
-        altKey: sourceEvent.altKey,
-        metaKey: sourceEvent.metaKey,
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-      });
-      canvas.dispatchEvent(cloned);
-    };
-
-    const handleTouchStart = (event) => {
-      if (event.touches.length < 2) {
-        forwardingMultiTouchRef.current = false;
-        return;
-      }
-      forwardingMultiTouchRef.current = true;
-      event.preventDefault();
-      forwardTouchEvent("touchstart", event);
-    };
-
-    const handleTouchMove = (event) => {
-      if (!forwardingMultiTouchRef.current) return;
-      event.preventDefault();
-      forwardTouchEvent("touchmove", event);
-    };
-
-    const handleTouchEnd = (event) => {
-      if (!forwardingMultiTouchRef.current) return;
-      event.preventDefault();
-      forwardTouchEvent("touchend", event);
-      if (event.touches.length === 0 || event.changedTouches.length >= 1) {
-        forwardingMultiTouchRef.current = false;
-      }
-    };
-
-    overlayEl.addEventListener("touchstart", handleTouchStart, listenerOptions);
-    overlayEl.addEventListener("touchmove", handleTouchMove, listenerOptions);
-    overlayEl.addEventListener("touchend", handleTouchEnd, listenerOptions);
-    overlayEl.addEventListener("touchcancel", handleTouchEnd, listenerOptions);
-    window.addEventListener("touchend", handleTouchEnd, listenerOptions);
-    window.addEventListener("touchcancel", handleTouchEnd, listenerOptions);
-
-    return () => {
-      overlayEl.removeEventListener("wheel", handleWheel, listenerOptions);
-      overlayEl.removeEventListener("touchstart", handleTouchStart, listenerOptions);
-      overlayEl.removeEventListener("touchmove", handleTouchMove, listenerOptions);
-      overlayEl.removeEventListener("touchend", handleTouchEnd, listenerOptions);
-      overlayEl.removeEventListener("touchcancel", handleTouchEnd, listenerOptions);
-      window.removeEventListener("touchend", handleTouchEnd, listenerOptions);
-      window.removeEventListener("touchcancel", handleTouchEnd, listenerOptions);
-      forwardingMultiTouchRef.current = false;
-      activeTouchIds.clear();
-      cachedTouchEvents.clear();
-    };
-  }, [mapLoaded]);
-
-  useEffect(() => {
-    if (isInteracting) return;
-    scheduleLayout();
-  }, [isInteracting, scheduleLayout]);
-
-  useEffect(() => {
-    if (isInteracting) return;
-    if (!mapLoaded) return;
-    if (combinedPins.length === 0) return;
-    if (visualNodes.length === 0 && lastGoodNodesRef.current.length > 0) {
-      applyVisualNodes(lastGoodNodesRef.current);
-    }
-    if (labelNodes.length === 0 && lastGoodLabelsRef.current.length > 0) {
-      applyLabelNodes(lastGoodLabelsRef.current);
-    }
-    if (selectedPinId !== null && selectedPinId !== undefined) {
-      const selectedExists =
-        (visualNodes.length ? visualNodes : lastGoodNodesRef.current).some((n) => n.pin?.id === selectedPinId);
-      if (!selectedExists && lastGoodNodesRef.current.length > 0) {
-        applyVisualNodes(
-          lastGoodNodesRef.current.map((node) =>
-            node.pin?.id === selectedPinId ? { ...node, isSelected: true } : node
-          )
-        );
-      }
-    }
-  }, [
-    applyLabelNodes,
-    applyVisualNodes,
-    combinedPins,
-    isInteracting,
-    labelNodes,
-    mapLoaded,
-    selectedPinId,
-    visualNodes,
-  ]);
-
+  // Pending add-pin layer updates.
   useEffect(() => {
     if (!mapLoaded) return;
     const map = mapRef.current;
     if (!map || !map.getSource("pending-pin") || !map.getSource("pending-radius")) return;
 
     let cancelled = false;
-
     const updatePendingPin = async () => {
       const pendingSource = map.getSource("pending-pin");
       const radiusSource = map.getSource("pending-radius");
@@ -2511,9 +2007,7 @@ function MapView({
       await ensureEmojiImage(iconToUse);
       if (cancelled) return;
 
-      const circleFeature = buildCircleFeatureCollection(pendingLocation, PENDING_RADIUS_FEET);
-
-      radiusSource.setData(circleFeature);
+      radiusSource.setData(buildCircleFeatureCollection(pendingLocation, PENDING_RADIUS_FEET));
       pendingSource.setData({
         type: "FeatureCollection",
         features: [
@@ -2532,7 +2026,6 @@ function MapView({
     };
 
     updatePendingPin();
-
     return () => {
       cancelled = true;
     };
@@ -2559,12 +2052,13 @@ function MapView({
         left: 12,
         right: 12,
       };
-    } else if (panelPlacement === "side") {
+    }
+    if (panelPlacement === "side") {
       const hasLeftPanel = Boolean(activePanelBounds || pinPanelBounds || selectedPinId || enableAddMode);
       if (hasLeftPanel) {
         const panelRight = pinPanelBounds?.right || activePanelBounds?.right;
         const isLandscape = typeof window !== "undefined" && window.innerWidth < 960;
-        const fallbackLeft = isLandscape ? 358 : 498; // 340 + 18 or 480 + 18
+        const fallbackLeft = isLandscape ? 358 : 498;
         const leftPadding = panelRight ? panelRight + 18 : fallbackLeft;
 
         return {
@@ -2594,23 +2088,24 @@ function MapView({
 
     const locationKey = `${lat.toFixed(6)},${lng.toFixed(6)}`;
     const padding = computePadding();
-    const paddingKey = padding ? `${padding.top},${padding.bottom},${padding.left},${padding.right}` : "none";
+    const paddingKey = padding
+      ? `${padding.top},${padding.bottom},${padding.left},${padding.right}`
+      : "none";
 
-    // If both location and padding are unchanged, return early to avoid redundant eases
-    if (lastAddFocusLocationRef.current === locationKey && lastAddFocusPaddingRef.current === paddingKey) return;
+    if (lastAddFocusLocationRef.current === locationKey && lastAddFocusPaddingRef.current === paddingKey) {
+      return;
+    }
 
-    const rawZoom = map.getZoom();
-    const safeCurrentZoom = typeof rawZoom === "number" ? rawZoom : MAP_CLICK_TARGET_ZOOM;
+    const safeCurrentZoom = typeof map.getZoom() === "number" ? map.getZoom() : MAP_CLICK_TARGET_ZOOM;
     const targetZoom = Math.min(
-      map.getMaxZoom() || 20,
+      map.getMaxZoom() || MAX_MAP_ZOOM,
       Math.max(safeCurrentZoom, MAP_CLICK_TARGET_ZOOM)
     );
 
-    const normalizedPadding = padding ? normalizePadding(padding) : null;
     requestCameraEase({
       center: [lng, lat],
       zoom: targetZoom,
-      padding: normalizedPadding || undefined,
+      padding: padding ? normalizePadding(padding) : undefined,
       duration: smoothDuration(safeCurrentZoom, targetZoom),
       easing: easeInOut,
       force: true,
@@ -2618,14 +2113,7 @@ function MapView({
 
     lastAddFocusLocationRef.current = locationKey;
     lastAddFocusPaddingRef.current = paddingKey;
-  }, [
-    computePadding,
-    enableAddMode,
-    mapLoaded,
-    panelPlacement,
-    pendingLocation,
-    requestCameraEase,
-  ]);
+  }, [computePadding, enableAddMode, mapLoaded, panelPlacement, pendingLocation, requestCameraEase]);
 
   useEffect(() => {
     if (selectedPinId === null || selectedPinId === undefined) return;
@@ -2641,71 +2129,112 @@ function MapView({
     if (!mapLoaded) return;
     if (selectedPinId === null || selectedPinId === undefined) {
       lastEasedPinIdRef.current = null;
-      prevSelectedPinIdRef.current = null;
-      lastFocusedPinRef.current = null;
       return;
     }
 
     const map = mapRef.current;
     if (!map) return;
 
-    // If we are on mobile (bottom placement), we need valid pinPanelBounds to do the padded ease.
-    // If pinPanelBounds is null (or bottomPadding is 0), we wait until they are available.
     const isMobile = panelPlacement === "bottom";
     const padding = computePadding();
-    
     if (isMobile && (!pinPanelBounds || !padding || padding.bottom === 0)) {
-      // Wait for pinPanelBounds to be measured and set
       return;
     }
 
-    // If we already eased for this pin ID, don't ease again (e.g. if the user drags the map)
     if (lastEasedPinIdRef.current === selectedPinId) return;
 
     const selectedPin = combinedPins.find((pin) => pin.id === selectedPinId);
-    if (!selectedPin || typeof selectedPin.lng !== "number" || typeof selectedPin.lat !== "number") return;
+    if (!selectedPin || typeof selectedPin.lng !== "number" || typeof selectedPin.lat !== "number") {
+      return;
+    }
 
     const destination = [selectedPin.lng, selectedPin.lat];
-    const targetZoom = Math.min(map.getMaxZoom() || 20, CITY_OVERVIEW_ZOOM);
-
+    const targetZoom = Math.min(map.getMaxZoom() || MAX_MAP_ZOOM, CITY_OVERVIEW_ZOOM);
     lastEasedPinIdRef.current = selectedPinId;
-    prevSelectedPinIdRef.current = selectedPinId;
-    lastFocusedPinRef.current = selectedPinId;
 
-    const normalizedPadding = padding ? normalizePadding(padding) : null;
     requestCameraEase({
       center: destination,
       zoom: targetZoom,
-      padding: normalizedPadding || undefined,
+      padding: padding ? normalizePadding(padding) : undefined,
       duration: smoothDuration(map.getZoom(), targetZoom),
       easing: easeInOut,
       force: true,
     });
   }, [combinedPins, computePadding, mapLoaded, panelPlacement, requestCameraEase, selectedPinId, pinPanelBounds]);
 
-  const computeClusterZoomTarget = useCallback((map, node) => {
-    const container = map.getContainer();
-    const viewportSpan = Math.max(container?.clientWidth || 0, container?.clientHeight || 0);
-    const clusterSpan = node.clusterSpan || 0;
-    const focusCenter = node.focusCenter || node.center;
-    const effectiveSpan = clusterSpan > 0 ? clusterSpan : PIN_DIAMETER * 2.5;
-    const desiredSpan =
-      viewportSpan > 0 ? Math.max(effectiveSpan * 0.9, viewportSpan * 0.32) : effectiveSpan;
-    const zoomDelta =
-      viewportSpan > 0 && desiredSpan > 0
-        ? Math.log2(Math.max(viewportSpan, 1) / Math.max(desiredSpan, 1))
-        : 1.2;
-    const clampedDelta = Math.max(0.8, Math.min(zoomDelta, 2.6));
-    const targetZoom = Math.min(map.getMaxZoom() || 20, map.getZoom() + clampedDelta);
-    return { targetZoom, focusCenter };
+  // Drag-vs-click guard so starting a drag on top of a pin/cluster pans the map smoothly.
+  const handleNodePointerDown = useCallback((event) => {
+    pointerDownRef.current = {
+      active: true,
+      x: event.clientX,
+      y: event.clientY,
+      dragged: false,
+    };
+  }, []);
+
+  useEffect(() => {
+    const handlePointerMove = (event) => {
+      const st = pointerDownRef.current;
+      if (!st.active || st.dragged) return;
+      if (Math.hypot(event.clientX - st.x, event.clientY - st.y) > DRAG_THRESHOLD_PX) {
+        st.dragged = true;
+        setHoveredNodeKey(null);
+      }
+    };
+    const handlePointerEnd = () => {
+      pointerDownRef.current.active = false;
+    };
+    window.addEventListener("pointermove", handlePointerMove, { passive: true });
+    window.addEventListener("pointerup", handlePointerEnd, { passive: true });
+    window.addEventListener("pointercancel", handlePointerEnd, { passive: true });
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerEnd);
+      window.removeEventListener("pointercancel", handlePointerEnd);
+    };
+  }, []);
+
+  const handleNodePointerEnter = useCallback((event, nodeKey) => {
+    if (event.pointerType === "touch") return;
+    if (pointerDownRef.current.dragged) return;
+    setHoveredNodeKey(nodeKey);
+  }, []);
+
+  const handleNodePointerLeave = useCallback((nodeKey) => {
+    setHoveredNodeKey((prev) => (prev === nodeKey ? null : prev));
+  }, []);
+
+  const handleNodeFocus = useCallback((event, nodeKey) => {
+    try {
+      if (event.currentTarget?.matches?.(":focus-visible")) {
+        setFocusedNodeKey(nodeKey);
+      }
+    } catch {
+      // ignore selector issues in older environments
+    }
+  }, []);
+
+  const handleNodeBlur = useCallback((nodeKey) => {
+    setFocusedNodeKey((prev) => (prev === nodeKey ? null : prev));
   }, []);
 
   const handleNodeClick = useCallback(
     (event, node) => {
       event.stopPropagation();
       event.preventDefault();
+      if (pointerDownRef.current.dragged) {
+        pointerDownRef.current.dragged = false;
+        return;
+      }
+      if (node.isExiting) return;
+
+      setHoveredNodeKey(null);
+      setFocusedNodeKey(null);
+
       const map = mapRef.current;
       if (!map) return;
+
+      const basePadding = normalizePadding(computePadding());
 
       if (node.category === "pending") {
         const destination =
@@ -2713,23 +2242,63 @@ function MapView({
             ? [node.pin.lng, node.pin.lat]
             : null;
         if (destination) {
+          const currentZoom = map.getZoom();
           const targetZoom = Math.min(
-            map.getMaxZoom() || 20,
-            Math.max(map.getZoom(), CITY_OVERVIEW_ZOOM)
+            map.getMaxZoom() || MAX_MAP_ZOOM,
+            Math.max(currentZoom, CITY_OVERVIEW_ZOOM)
           );
-          centerThenZoom(map, destination, targetZoom, animationFrameRef);
+          map.easeTo({
+            center: destination,
+            zoom: targetZoom,
+            padding: basePadding,
+            duration: smoothDuration(currentZoom, targetZoom),
+            easing: easeInOut,
+          });
         }
         return;
       }
 
-      if (node.isPlus) {
-        const { focusCenter, targetZoom } = computeClusterZoomTarget(map, node);
-        centerThenZoom(
-          map,
-          [focusCenter.lng, focusCenter.lat],
-          targetZoom,
-          animationFrameRef
-        );
+      if (node.isBadge) {
+        const currentZoom = map.getZoom();
+        const maxZoom = map.getMaxZoom() || MAX_MAP_ZOOM;
+        const bounds = node.memberBounds;
+        const hasSpan =
+          bounds &&
+          (Math.abs(bounds[1][0] - bounds[0][0]) > 1e-4 ||
+            Math.abs(bounds[1][1] - bounds[0][1]) > 1e-4);
+
+        if (hasSpan && typeof map.cameraForBounds === "function") {
+          const fitPadding = {
+            top: basePadding.top + 48,
+            bottom: basePadding.bottom + 48,
+            left: basePadding.left + 48,
+            right: basePadding.right + 48,
+          };
+          const cam = map.cameraForBounds(bounds, {
+            padding: fitPadding,
+            maxZoom: Math.min(maxZoom, Math.max(currentZoom + 3.0, CITY_OVERVIEW_ZOOM)),
+          });
+          const targetZoom = Math.min(
+            maxZoom,
+            Math.max(cam?.zoom ?? currentZoom + 1.8, currentZoom + 1.6)
+          );
+          map.easeTo({
+            center: cam?.center || node.focusCenter || node.anchorLngLat,
+            zoom: targetZoom,
+            padding: basePadding,
+            duration: smoothDuration(currentZoom, targetZoom),
+            easing: easeInOut,
+          });
+        } else {
+          const targetZoom = Math.min(maxZoom, Math.max(currentZoom + 2.2, CITY_OVERVIEW_ZOOM));
+          map.easeTo({
+            center: node.focusCenter || node.anchorLngLat,
+            zoom: targetZoom,
+            padding: basePadding,
+            duration: smoothDuration(currentZoom, targetZoom),
+            easing: easeInOut,
+          });
+        }
         return;
       }
 
@@ -2737,7 +2306,165 @@ function MapView({
         onPinSelectRef.current(node.pin);
       }
     },
-    [computeClusterZoomTarget]
+    [computePadding]
+  );
+
+  const registerPinEl = useCallback((key, el) => {
+    const map = pinElMapRef.current;
+    if (el) {
+      if (map.get(key) !== el) {
+        lastStyleCacheRef.current.delete(key);
+      }
+      map.set(key, el);
+    } else {
+      map.delete(key);
+    }
+  }, []);
+
+  const registerLabelEl = useCallback((key, el) => {
+    const map = labelElMapRef.current;
+    if (el) {
+      if (map.get(key) !== el) {
+        lastStyleCacheRef.current.delete(key);
+      }
+      map.set(key, el);
+    } else {
+      map.delete(key);
+    }
+  }, []);
+
+  const renderNodeButton = (node, isExiting) => {
+    const isSelected =
+      !isExiting &&
+      !node.isBadge &&
+      selectedPinId !== null &&
+      selectedPinId !== undefined &&
+      node.pin?.id === selectedPinId;
+    const bounceKey = !isExiting && !node.isBadge ? pinBounceKey(node.pin) : null;
+    const isBouncing = bounceKey !== null && bounceKey !== undefined && activeBounces.has(bounceKey);
+    const isRecent =
+      bounceKey !== null && bounceKey !== undefined && recentApprovedKeySet.has(bounceKey);
+
+    const className = [
+      "pin-node",
+      node.isBadge ? "cluster-badge" : "",
+      node.category === "pending" ? "pending" : "",
+      isSelected ? "selected" : "",
+      node.clusterSize > 1 ? "cluster-member" : "",
+      isRecent ? "recent" : "",
+      isBouncing ? "is-bouncing" : "",
+      isExiting ? "is-exiting" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    const badgeText = node.badgeText || "";
+    const badgeCountClass =
+      badgeText.length >= 4 ? "pin-badge-count compact" : "pin-badge-count";
+
+    return (
+      <button
+        key={node.key}
+        ref={(el) => registerPinEl(node.key, el)}
+        type="button"
+        className={className}
+        tabIndex={isExiting ? -1 : 0}
+        aria-hidden={isExiting ? true : undefined}
+        onPointerDown={isExiting ? undefined : handleNodePointerDown}
+        onPointerEnter={
+          isExiting ? undefined : (event) => handleNodePointerEnter(event, node.key)
+        }
+        onPointerLeave={isExiting ? undefined : () => handleNodePointerLeave(node.key)}
+        onFocus={isExiting ? undefined : (event) => handleNodeFocus(event, node.key)}
+        onBlur={isExiting ? undefined : () => handleNodeBlur(node.key)}
+        onClick={isExiting ? undefined : (event) => handleNodeClick(event, node)}
+        title={
+          node.category === "pending" && visibleStaticLabelPinKeys.has(node.key)
+            ? "Pending moderation review"
+            : undefined
+        }
+        aria-label={
+          node.isBadge
+            ? node.cityTitle
+              ? `${node.cityTitle}, ${node.clusterSize} pins — zoom in`
+              : `${node.clusterSize} pins — zoom in`
+            : node.category === "pending"
+              ? "Pending pin awaiting moderation"
+              : node.labelText || "Map pin"
+        }
+      >
+        <span className="pin-circle">
+          {node.isBadge ? (
+            <span className={badgeCountClass} aria-hidden>
+              {badgeText}
+            </span>
+          ) : (
+            <span className="pin-emoji" aria-hidden>
+              {node.icon || DEFAULT_EMOJI}
+            </span>
+          )}
+        </span>
+      </button>
+    );
+  };
+
+  const overlayContent = (
+    <div ref={overlayElRef} className="pin-overlay">
+      {exitingNodes.map((node) => renderNodeButton(node, true))}
+      {mountedNodes.map((node) => renderNodeButton(node, false))}
+      {mountedLabels.map((label) => {
+        const className = [
+          "pin-label",
+          label.category === "pending" ? "pending" : "",
+          label.side === "left" ? "left" : "right",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        return (
+          <div
+            key={label.key}
+            ref={(el) => registerLabelEl(label.key, el)}
+            className={className}
+            style={{
+              width: `${label.width}px`,
+              height: `${label.height}px`,
+              textAlign: label.side === "left" ? "right" : "left",
+            }}
+            aria-hidden
+          >
+            <span className="pin-label-line primary">{label.lines[0]}</span>
+            {label.lines[1] && (
+              <span className="pin-label-line secondary">{label.lines[1]}</span>
+            )}
+          </div>
+        );
+      })}
+      {activeHoverNode && activeHoverContent && (
+        <div
+          ref={hoverLabelElRef}
+          className={[
+            "pin-hover-label",
+            activeHoverContent.isCluster ? "is-cluster" : "",
+            activeHoverContent.isPending ? "is-pending" : "",
+          ]
+            .filter(Boolean)
+            .join(" ")}
+          data-side={!activeHoverNode.isBadge && (activeHoverNode.dx ?? 0) < -1 ? "left" : "right"}
+          aria-hidden
+        >
+          <div key={activeHoverNode.key} className="pin-hover-label-card">
+            <span className="pin-hover-label-line primary">
+              {activeHoverContent.primary}
+            </span>
+            {activeHoverContent.secondary && (
+              <span className="pin-hover-label-line secondary">
+                {activeHoverContent.secondary}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
   );
 
   if (!styleUrlMemo) {
@@ -2764,97 +2491,7 @@ function MapView({
         </div>
       )}
       <div ref={mapContainerRef} className="map-container" />
-      <div className="pin-overlay" ref={overlayRef}>
-        {visualNodes
-          .map((node) =>
-            selectedPinId !== null && selectedPinId !== undefined && node.pin?.id === selectedPinId
-              ? { ...node, isSelected: true }
-              : node
-          )
-          .map((node) => {
-          const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-          const shouldAnimate = !isInteracting && now < dataAnimationUntilRef.current;
-          const emoji = node.isPlus ? CLUSTER_PLUS_EMOJI : node.category === "pending" ? PENDING_REVIEW_EMOJI : node.icon || DEFAULT_EMOJI;
-          const transitionSpeed = shouldAnimate ? Math.round(ANIMATION_TIMING.move * 1.25) : 0;
-          const baseScale = node.clusterSize > 1 ? 0.97 : 1;
-          const opacity = node.visibilityAlpha ?? 1;
-          const bounceKey = pinBounceKey(node.pin);
-          const isBouncing = bounceKey !== null && bounceKey !== undefined && activeBounces.has(bounceKey);
-          const isRecent = bounceKey !== null && bounceKey !== undefined && recentApprovedKeySet.has(bounceKey);
-          const style = {
-            transform: `translate(${node.x - PIN_RADIUS}px, ${node.y - PIN_RADIUS}px) scale(${baseScale})`,
-            opacity,
-            transition: shouldAnimate
-              ? `transform ${transitionSpeed}ms cubic-bezier(0.2, 0.7, 0.3, 1), opacity ${ANIMATION_TIMING.filter}ms ease`
-              : "transform 0ms linear, opacity 0ms linear",
-          };
-          const className = [
-            "pin-node",
-            node.isPlus ? "plus" : "",
-            node.category === "pending" ? "pending" : "",
-            node.isSelected ? "selected" : "",
-            node.clusterSize > 1 ? "cluster-member" : "",
-            isRecent ? "recent" : "",
-            isBouncing ? "is-bouncing" : "",
-          ]
-            .filter(Boolean)
-            .join(" ");
-
-          return (
-            <button
-              key={node.key}
-              type="button"
-              className={className}
-              style={style}
-              onClick={(event) => handleNodeClick(event, node)}
-              title={node.category === "pending" ? "Pending moderation review" : undefined}
-              aria-label={
-                node.isPlus
-                  ? `${node.clusterSize} pins`
-                  : node.category === "pending"
-                    ? "Pending pin awaiting moderation"
-                    : node.labelText || "Map pin"
-              }
-            >
-              <span className="pin-circle">
-                <span className="pin-emoji" aria-hidden>
-                  {emoji}
-                </span>
-              </span>
-            </button>
-          );
-        })}
-
-        {labelNodes.map((label) => {
-          const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-          const shouldAnimate = !isInteracting && now < dataAnimationUntilRef.current;
-          const transitionSpeed = shouldAnimate ? Math.round(ANIMATION_TIMING.label * 1.1) : 0;
-          const alpha = label.visibilityAlpha ?? 1;
-          const baseOpacity = alpha * (shouldAnimate && label.phase === "exit" ? 0 : 1);
-          const style = {
-            left: `${label.anchorX}px`,
-            top: `${label.anchorY}px`,
-            width: `${label.width}px`,
-            height: `${label.height}px`,
-            opacity: baseOpacity,
-            transition: shouldAnimate ? `opacity ${transitionSpeed}ms ease` : "opacity 0ms linear",
-            textAlign: label.side === "left" ? "right" : "left",
-          };
-          const className = [
-            "pin-label",
-            label.category === "pending" ? "pending" : "",
-            label.side === "left" ? "left" : "right",
-          ]
-            .filter(Boolean)
-            .join(" ");
-          return (
-            <div key={label.key} className={className} style={style} aria-hidden>
-              <span className="pin-label-line primary">{label.lines[0]}</span>
-              {label.lines[1] && <span className="pin-label-line secondary">{label.lines[1]}</span>}
-            </div>
-          );
-        })}
-      </div>
+      {overlayHost ? createPortal(overlayContent, overlayHost) : null}
     </div>
   );
 }
