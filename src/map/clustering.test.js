@@ -21,6 +21,11 @@ import { layoutClustersOnHexLattice, formatBadgeCount } from "./honeycombLayout.
 import { resolveClusterCityLabel } from "./clusterCity.js";
 import { computeDeclutteredLabels } from "./labelDeclutter.js";
 import { PinSnapTracker } from "./pinAnimator.js";
+import {
+  createOffsetTransform,
+  transformNodeOffset,
+  shortestBearingDelta,
+} from "./screenOffset.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const loadTestPath = path.resolve(__dirname, "../../load_test.csv");
@@ -1517,4 +1522,255 @@ test("badge nodes carry resolved cityTitle across dev-dummy-pins.json", () => {
       assert.equal(badge.citySubtitle, `${badge.clusterSize} pins`);
     }
   }
+});
+
+test("createOffsetTransform and transformNodeOffset rotate offsets accurately for all bearings", () => {
+  const cases = [
+    { bearing: 0, dx: 10, dy: 0, ex: 10, ey: 0 },
+    { bearing: 0, dx: 0, dy: 10, ex: 0, ey: 10 },
+    { bearing: 90, dx: 10, dy: 0, ex: 0, ey: -10 },
+    { bearing: 90, dx: 0, dy: 10, ex: 10, ey: 0 },
+    { bearing: -90, dx: 10, dy: 0, ex: 0, ey: 10 },
+    { bearing: -90, dx: 0, dy: 10, ex: -10, ey: 0 },
+    { bearing: 180, dx: 10, dy: 0, ex: -10, ey: 0 },
+    { bearing: 180, dx: 0, dy: 10, ex: 0, ey: -10 },
+  ];
+
+  for (const c of cases) {
+    const tf = createOffsetTransform({ bearingDeg: c.bearing, isLowZoomGlobe: false });
+    const out = transformNodeOffset(c.dx, c.dy, [0, 0], tf, 1);
+    assert.ok(
+      Math.abs(out.dx - c.ex) < 1e-6 && Math.abs(out.dy - c.ey) < 1e-6,
+      `bearing=${c.bearing} (${c.dx},${c.dy}) expected (${c.ex},${c.ey}), got (${out.dx.toFixed(4)},${out.dy.toFixed(4)})`
+    );
+  }
+
+  // Globe center point must agree identically with Mercator bearing rotation.
+  for (const bearing of [0, 45, 90, -75, 180]) {
+    const mercTf = createOffsetTransform({ bearingDeg: bearing, isLowZoomGlobe: false });
+    const globeTf = createOffsetTransform({
+      bearingDeg: bearing,
+      isLowZoomGlobe: true,
+      centerLng: -78,
+      centerLat: 37,
+    });
+    const mOut = transformNodeOffset(14, -9, [-78, 37], mercTf, 1);
+    const gOut = transformNodeOffset(14, -9, [-78, 37], globeTf, 1);
+    assert.ok(
+      Math.abs(mOut.dx - gOut.dx) < 1e-6 && Math.abs(mOut.dy - gOut.dy) < 1e-6,
+      `globe center mismatch at bearing=${bearing}`
+    );
+  }
+
+  assert.equal(shortestBearingDelta(355, 5), 10);
+  assert.equal(shortestBearingDelta(-170, 170), 20);
+  assert.equal(shortestBearingDelta(90, -90), 180);
+});
+
+test("700-pin Mercator preserves overlap-free hex grid identically at any map bearing", () => {
+  const pins = build700RealisticPins();
+  const bearings = [0, 17, 30, 60, 80, 90, 135, 180, -45, -90];
+
+  for (const z of [2.4, 3.2, 4.4, 5.6, 8.0]) {
+    const clusters = buildDeterministicClusters(pins, z, "mercator");
+    const { nodes } = layoutClustersOnHexLattice(clusters, { layoutZoom: z });
+    const worldSize = 512 * Math.pow(2, z);
+
+    const projectAll = (bearingDeg) => {
+      const rad = (bearingDeg * Math.PI) / 180;
+      const cosB = Math.cos(rad);
+      const sinB = Math.sin(rad);
+      const tf = createOffsetTransform({ bearingDeg, isLowZoomGlobe: false });
+      return nodes.map((node) => {
+        const p = projectToWorldPx(node.anchorLngLat[0], node.anchorLngLat[1], worldSize);
+        const ax = p.wx * cosB + p.wy * sinB;
+        const ay = -p.wx * sinB + p.wy * cosB;
+        const off = transformNodeOffset(node.dx, node.dy, node.anchorLngLat, tf, 1);
+        return {
+          node,
+          x: ax + off.dx,
+          y: ay + off.dy,
+          r: (PIN_DIAMETER * node.scale) / 2,
+        };
+      });
+    };
+
+    const basePositions = projectAll(0);
+    for (const bearing of bearings) {
+      const rotPositions = projectAll(bearing);
+      let worstGap = Infinity;
+      for (let i = 0; i < rotPositions.length; i += 1) {
+        const a = rotPositions[i];
+        const a0 = basePositions[i];
+        for (let j = i + 1; j < rotPositions.length; j += 1) {
+          const b = rotPositions[j];
+          const b0 = basePositions[j];
+          const dRot = Math.hypot(a.x - b.x, a.y - b.y);
+          const d0 = Math.hypot(a0.x - b0.x, a0.y - b0.y);
+          assert.ok(
+            Math.abs(dRot - d0) < 1e-6,
+            `z=${z} bearing=${bearing}: pairwise distance drifted (${dRot} vs ${d0})`
+          );
+          const gap = dRot - a.r - b.r;
+          if (gap < worstGap) worstGap = gap;
+        }
+      }
+      assert.ok(
+        worstGap >= 0,
+        `z=${z} bearing=${bearing}: pin overlap detected (worstGap=${worstGap.toFixed(2)}px)`
+      );
+    }
+  }
+});
+
+test("700-pin Globe low-zoom preserves overlap-free hex grid at any map bearing", () => {
+  const devDummyPath = path.resolve(__dirname, "../../public/dev-dummy-pins.json");
+  const pins = fs.existsSync(devDummyPath)
+    ? JSON.parse(fs.readFileSync(devDummyPath, "utf8")).map((p, i) => ({
+        ...p,
+        __kind: "approved",
+        __order: i,
+        __key: `approved-${p.id}`,
+      }))
+    : build700RealisticPins();
+
+  const globeProjectRotated = (lng, lat, centerLng, centerLat, zoom, bearingDeg) => {
+    const worldSize = 512 * Math.pow(2, zoom);
+    const cosCL = Math.max(0.35, Math.cos((centerLat * Math.PI) / 180));
+    const R = worldSize / (2 * Math.PI * cosCL);
+    const v = lngLatToUnitVec(lng, lat);
+    const c = lngLatToUnitVec(centerLng, centerLat);
+    const tf = createOffsetTransform({
+      bearingDeg,
+      isLowZoomGlobe: true,
+      centerLng,
+      centerLat,
+    });
+    const [rx, ry, rz] = tf.screenRight;
+    const [dx, dy, dz] = tf.screenDown;
+    const camDist = 900 * 1.5;
+    const dot = v.ux * c.ux + v.uy * c.uy + v.uz * c.uz;
+    const persp = camDist / (camDist + (1 - dot) * R);
+    return {
+      x: (v.ux * rx + v.uy * ry + v.uz * rz) * R * persp,
+      y: (v.ux * dx + v.uy * dy + v.uz * dz) * R * persp,
+      limbScale: Math.max(0.58, Math.min(1, dot * persp)),
+      dot,
+      tf,
+    };
+  };
+
+  const cases = [
+    {
+      label: "US",
+      centerLng: -78,
+      centerLat: 37,
+      filter: ([lng, lat]) => lng > -105 && lng < -60 && lat > 22 && lat < 50,
+    },
+    {
+      label: "EU",
+      centerLng: 10,
+      centerLat: 50,
+      filter: ([lng, lat]) => lng > -10 && lng < 25 && lat > 36 && lat < 60,
+    },
+  ];
+
+  for (const z of [2.4, 3.2]) {
+    const clusters = buildDeterministicClusters(pins, z, "globe");
+    for (const c of cases) {
+      const { nodes } = layoutClustersOnHexLattice(clusters, {
+        layoutZoom: z,
+        globeCenterLat: c.centerLat,
+      });
+
+      let refWorstGap = null;
+      for (const bearing of [0, 45, 80, 90, 180, -75]) {
+        const projected = nodes
+          .filter((n) => c.filter(n.anchorLngLat))
+          .map((n) => {
+            const p = globeProjectRotated(
+              n.anchorLngLat[0],
+              n.anchorLngLat[1],
+              c.centerLng,
+              c.centerLat,
+              z,
+              bearing
+            );
+            const off = transformNodeOffset(n.dx, n.dy, n.anchorLngLat, p.tf, p.limbScale);
+            return {
+              dot: p.dot,
+              x: p.x + off.dx,
+              y: p.y + off.dy,
+              r: (PIN_DIAMETER * n.scale * p.limbScale) / 2,
+            };
+          })
+          .filter((p) => p.dot > 0.6);
+
+        let worstGap = Infinity;
+        for (let i = 0; i < projected.length; i += 1) {
+          for (let j = i + 1; j < projected.length; j += 1) {
+            const g =
+              Math.hypot(projected[i].x - projected[j].x, projected[i].y - projected[j].y) -
+              projected[i].r -
+              projected[j].r;
+            if (g < worstGap) worstGap = g;
+          }
+        }
+        assert.ok(
+          worstGap >= 2.0,
+          `Globe ${c.label} z=${z} bearing=${bearing}: expected positive gap >= 2.0px, got ${worstGap.toFixed(2)}px`
+        );
+        if (refWorstGap === null) {
+          refWorstGap = worstGap;
+        } else {
+          assert.ok(
+            Math.abs(worstGap - refWorstGap) < 1e-6,
+            `Globe ${c.label} z=${z} bearing=${bearing}: gap not bearing-invariant (${worstGap} vs ${refWorstGap})`
+          );
+        }
+      }
+    }
+  }
+});
+
+test("PinSnapTracker reconciles rotated offsets accurately at 90deg bearing", () => {
+  const tracker = new PinSnapTracker();
+  const tf = createOffsetTransform({ bearingDeg: 90, isLowZoomGlobe: false });
+  // Map rotated +90deg: East (+lng) points UP (-y), South (+lat-down) points RIGHT (+x).
+  const projectRotated = ([lng, lat]) => ({ x: -lat * 10, y: -lng * 10 });
+  const transformOffset = (node) =>
+    transformNodeOffset(node.dx, node.dy, node.anchorLngLat, tf, 1);
+
+  const prevNodes = [
+    { key: "stay", isBadge: false, anchorLngLat: [10, 20], dx: 20, dy: 0, scale: 1 },
+    { key: "shift", isBadge: false, anchorLngLat: [10, 20], dx: 20, dy: 0, scale: 1 },
+  ];
+  const nextNodes = [
+    { key: "stay", isBadge: false, anchorLngLat: [10, 20], dx: 20, dy: 0, scale: 1 },
+    { key: "shift", isBadge: false, anchorLngLat: [10, 20], dx: 0, dy: 20, scale: 1 },
+  ];
+
+  tracker.reconcile(
+    prevNodes,
+    nextNodes,
+    new Map([
+      ["stay", [10, 20]],
+      ["shift", [10, 20]],
+    ]),
+    projectRotated,
+    1000,
+    { animate: true, reducedMotion: false, bounds: { width: 1000, height: 800 }, transformOffset }
+  );
+
+  // Unchanged rotated pin must stay stationary with zero snap track.
+  const stay = tracker.sample("stay", 1, 1000);
+  assert.equal(stay.active, false);
+  assert.equal(stay.dx, 0);
+  assert.equal(stay.dy, 0);
+
+  // Shifted pin: prev screen offset (0, -20), next screen offset (+20, 0) -> snap delta (-20, -20).
+  const shift = tracker.sample("shift", 1, 1000);
+  assert.equal(shift.active, true);
+  assert.ok(Math.abs(shift.dx - -20) < 1e-6, `expected dx=-20, got ${shift.dx}`);
+  assert.ok(Math.abs(shift.dy - -20) < 1e-6, `expected dy=-20, got ${shift.dy}`);
 });

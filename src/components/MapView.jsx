@@ -22,6 +22,11 @@ import { quantizeZoom, buildDeterministicClusters } from "../map/clustering";
 import { layoutClustersOnHexLattice } from "../map/honeycombLayout";
 import { computeDeclutteredLabels } from "../map/labelDeclutter";
 import { PinSnapTracker } from "../map/pinAnimator";
+import {
+  createOffsetTransform,
+  transformNodeOffset,
+  shortestBearingDelta,
+} from "../map/screenOffset";
 
 const DEFAULT_EMOJI = "🙂";
 const PENDING_REVIEW_EMOJI = "❗";
@@ -39,6 +44,7 @@ const MAX_MAP_ZOOM = 17;
 const MAX_BASEMAP_SOURCE_ZOOM = 14;
 const MAX_TILE_CACHE_ZOOM_LEVELS = 8;
 const WINDOW_REFRESH_SHIFT_PX = 260;
+const WINDOW_REFRESH_BEARING_DEG = 18;
 const VIEWPORT_MOUNT_PAD_PX = 360;
 const DRAG_THRESHOLD_PX = 5;
 const HOVER_LABEL_GAP_PX = 6;
@@ -89,6 +95,7 @@ const LAND_BOUNDS = new maplibregl.LngLatBounds(
 const buildDefaultCameraState = () => ({
   center: [...DEFAULT_FALLBACK_CENTER],
   zoom: DEFAULT_FALLBACK_ZOOM,
+  bearing: 0,
   padding: null,
 });
 
@@ -591,6 +598,26 @@ const getMapProjectionType = (map) => {
   return name === "globe" ? "globe" : "mercator";
 };
 
+const getMapEffectiveBearing = (map) => {
+  const bearing = typeof map?.getBearing === "function" ? map.getBearing() : 0;
+  const roll = typeof map?.getRoll === "function" ? map.getRoll() : 0;
+  return (Number.isFinite(bearing) ? bearing : 0) + (Number.isFinite(roll) ? roll : 0);
+};
+
+const getOffsetTransform = (map, globeMetrics = null) => {
+  const bearingDeg = getMapEffectiveBearing(map);
+  if (globeMetrics?.isLowZoomGlobe) {
+    const center = map?.getCenter?.();
+    return createOffsetTransform({
+      bearingDeg,
+      isLowZoomGlobe: true,
+      centerLng: center?.lng ?? 0,
+      centerLat: center?.lat ?? 0,
+    });
+  }
+  return createOffsetTransform({ bearingDeg, isLowZoomGlobe: false });
+};
+
 function MapView({
   pins,
   pendingPins = [],
@@ -662,6 +689,7 @@ function MapView({
   const currentProjectionForClustersRef = useRef(null);
   const hasInitialLayoutRef = useRef(false);
   const lastWindowCenterRef = useRef(null);
+  const lastWindowBearingRef = useRef(0);
   const snapTrackerRef = useRef(null);
   if (!snapTrackerRef.current) {
     snapTrackerRef.current = new PinSnapTracker();
@@ -1015,6 +1043,15 @@ function MapView({
     const boundsHeight = container?.clientHeight || 0;
     if (boundsWidth < 10 || boundsHeight < 10) return;
 
+    const isGlobe = getMapProjectionType(map) === "globe";
+    const globeMetrics =
+      globeMetricsArg !== undefined
+        ? globeMetricsArg
+        : isGlobe
+          ? getGlobeHorizonMetrics(map)
+          : null;
+    const offsetTransform = getOffsetTransform(map, globeMetrics);
+
     const tracker = snapTrackerRef.current;
     const live = tracker.livePositions.get(node.key);
     let x;
@@ -1029,20 +1066,20 @@ function MapView({
       opacityNum = live.opacity <= 0.08 ? 0 : live.opacity;
     } else {
       const [lng, lat] = node.anchorLngLat;
-      const isGlobe = getMapProjectionType(map) === "globe";
-      const globeMetrics =
-        globeMetricsArg !== undefined
-          ? globeMetricsArg
-          : isGlobe
-            ? getGlobeHorizonMetrics(map)
-            : null;
       const limb = globeMetrics
         ? computeGlobeLimb(globeMetrics, lng, lat)
         : { visible: true, alpha: 1, limbScale: 1 };
       const pt = map.project([lng, lat]);
       if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return;
-      x = pt.x + (node.dx ?? 0) * limb.limbScale;
-      y = pt.y + (node.dy ?? 0) * limb.limbScale;
+      const rotOff = transformNodeOffset(
+        node.dx,
+        node.dy,
+        node.anchorLngLat,
+        offsetTransform,
+        limb.limbScale
+      );
+      x = pt.x + rotOff.dx;
+      y = pt.y + rotOff.dy;
       scale = (node.scale ?? 1) * limb.limbScale;
       opacityNum = limb.visible && limb.alpha > 0.08 ? limb.alpha : 0;
     }
@@ -1059,7 +1096,14 @@ function MapView({
     const leftLeft = x - pinExtent - HOVER_LABEL_GAP_PX - labelWidth;
     const fitsRight = rightLeft + labelWidth <= boundsWidth - HOVER_LABEL_EDGE_MARGIN_PX;
     const fitsLeft = leftLeft >= HOVER_LABEL_EDGE_MARGIN_PX;
-    const preferLeft = !node.isBadge && (node.dx ?? 0) < -1;
+    const screenOff = transformNodeOffset(
+      node.dx,
+      node.dy,
+      node.anchorLngLat,
+      offsetTransform,
+      1
+    );
+    const preferLeft = !node.isBadge && screenOff.dx < -1;
 
     let side;
     if (preferLeft) {
@@ -1090,6 +1134,7 @@ function MapView({
     const now = typeof nowArg === "number" ? nowArg : performance.now();
     const isGlobe = getMapProjectionType(map) === "globe";
     const globeMetrics = isGlobe ? getGlobeHorizonMetrics(map) : null;
+    const offsetTransform = getOffsetTransform(map, globeMetrics);
     if (overlayElRef.current) {
       overlayElRef.current.classList.toggle(
         "is-globe-low",
@@ -1118,8 +1163,15 @@ function MapView({
       const snap = tracker.sample(node.key, node.scale ?? 1, now);
       if (snap.active) anyActive = true;
 
-      const x = pt.x + (node.dx ?? 0) * limb.limbScale + snap.dx;
-      const y = pt.y + (node.dy ?? 0) * limb.limbScale + snap.dy;
+      const rotOff = transformNodeOffset(
+        node.dx,
+        node.dy,
+        node.anchorLngLat,
+        offsetTransform,
+        limb.limbScale
+      );
+      const x = pt.x + rotOff.dx + snap.dx;
+      const y = pt.y + rotOff.dy + snap.dy;
       const finalScale = snap.scale * limb.limbScale;
       let rimFade = 1;
       if (globeMetrics) {
@@ -1189,8 +1241,15 @@ function MapView({
           ? computeGlobeLimb(globeMetrics, lng, lat)
           : { visible: true, alpha: 1, limbScale: 1 };
         const pt = map.project([lng, lat]);
-        x = pt.x + (label.pinDx ?? 0) * limb.limbScale;
-        y = pt.y + (label.pinDy ?? 0) * limb.limbScale;
+        const rotOff = transformNodeOffset(
+          label.pinDx,
+          label.pinDy,
+          label.anchorLngLat,
+          offsetTransform,
+          limb.limbScale
+        );
+        x = pt.x + rotOff.dx;
+        y = pt.y + rotOff.dy;
         opacityNum = limb.visible && limb.alpha > 0.08 ? limb.alpha : 0;
       }
 
@@ -1253,6 +1312,7 @@ function MapView({
     const mounted = [];
     const pad = VIEWPORT_MOUNT_PAD_PX;
     const selId = selectedPinIdRef.current;
+    const offsetTransform = getOffsetTransform(map, globeMetrics);
 
     for (let i = 0; i < nodes.length; i += 1) {
       const node = nodes[i];
@@ -1267,8 +1327,15 @@ function MapView({
       }
       const pt = map.project([lng, lat]);
       if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
-      const x = pt.x + (node.dx ?? 0) * limbScale;
-      const y = pt.y + (node.dy ?? 0) * limbScale;
+      const rotOff = transformNodeOffset(
+        node.dx,
+        node.dy,
+        node.anchorLngLat,
+        offsetTransform,
+        limbScale
+      );
+      const x = pt.x + rotOff.dx;
+      const y = pt.y + rotOff.dy;
       let rimFade = 1;
       if (globeMetrics) {
         const distFromCenter = Math.hypot(
@@ -1318,6 +1385,7 @@ function MapView({
     if (mapCenter) {
       lastWindowCenterRef.current = { lng: mapCenter.lng, lat: mapCenter.lat };
     }
+    lastWindowBearingRef.current = getMapEffectiveBearing(map);
 
     const { mounted, visibleEntries } = filterNodesToViewport(
       allNodesRef.current,
@@ -1412,9 +1480,11 @@ function MapView({
       pinMembershipRef.current = pinMembership;
 
       const globeMetrics = isGlobe ? getGlobeHorizonMetrics(map) : null;
+      const offsetTransform = getOffsetTransform(map, globeMetrics);
       if (mapCenter) {
         lastWindowCenterRef.current = { lng: mapCenter.lng, lat: mapCenter.lat };
       }
+      lastWindowBearingRef.current = getMapEffectiveBearing(map);
 
       const { mounted, visibleEntries } = filterNodesToViewport(
         nodes,
@@ -1427,6 +1497,19 @@ function MapView({
       const shouldAnimate = animate && hasInitialLayoutRef.current;
       const now = performance.now();
       const projectFn = (lngLat) => map.project(lngLat);
+      const transformOffset = (node) => {
+        const [lng, lat] = node.anchorLngLat;
+        const limbScale = globeMetrics
+          ? computeGlobeLimb(globeMetrics, lng, lat).limbScale
+          : 1;
+        return transformNodeOffset(
+          node.dx,
+          node.dy,
+          node.anchorLngLat,
+          offsetTransform,
+          limbScale
+        );
+      };
       const { exitingNodes: newExiting } = snapTrackerRef.current.reconcile(
         prevMounted,
         mounted,
@@ -1437,6 +1520,7 @@ function MapView({
           animate: shouldAnimate,
           reducedMotion: prefersReducedMotion(),
           bounds,
+          transformOffset,
         }
       );
 
@@ -1609,12 +1693,29 @@ function MapView({
     if (recentApprovedKeySet.size === 0) return;
     if (mountedNodes.length === 0) return;
 
+    const isGlobe = getMapProjectionType(map) === "globe";
+    const globeMetrics = isGlobe ? getGlobeHorizonMetrics(map) : null;
+    const offsetTransform = getOffsetTransform(map, globeMetrics);
+
     const candidateNodes = mountedNodes
       .filter((node) => node?.pin && recentApprovedKeySet.has(pinBounceKey(node.pin)))
       .map((node) => {
         const live = snapTrackerRef.current.livePositions.get(node.key);
-        const pt = live || map.project(node.anchorLngLat);
-        return { node, x: pt.x + (live ? 0 : node.dx ?? 0), y: pt.y + (live ? 0 : node.dy ?? 0) };
+        if (live) {
+          return { node, x: live.x, y: live.y };
+        }
+        const pt = map.project(node.anchorLngLat);
+        const limbScale = globeMetrics
+          ? computeGlobeLimb(globeMetrics, node.anchorLngLat[0], node.anchorLngLat[1]).limbScale
+          : 1;
+        const rotOff = transformNodeOffset(
+          node.dx,
+          node.dy,
+          node.anchorLngLat,
+          offsetTransform,
+          limbScale
+        );
+        return { node, x: pt.x + rotOff.dx, y: pt.y + rotOff.dy };
       })
       .filter(
         ({ x, y }) =>
@@ -1733,6 +1834,11 @@ function MapView({
       style: resolvedStyle,
       center: initialCamera.center || [...DEFAULT_FALLBACK_CENTER],
       zoom: typeof initialCamera.zoom === "number" ? initialCamera.zoom : DEFAULT_FALLBACK_ZOOM,
+      bearing: typeof initialCamera.bearing === "number" ? initialCamera.bearing : 0,
+      pitch: 0,
+      maxPitch: 0,
+      pitchWithRotate: false,
+      touchPitch: false,
       padding: initialCamera.padding || undefined,
       minZoom: MIN_MAP_ZOOM,
       maxZoom: MAX_MAP_ZOOM,
@@ -1754,6 +1860,7 @@ function MapView({
       lastCameraRef.current = {
         center: [center.lng, center.lat],
         zoom: map.getZoom(),
+        bearing: typeof map.getBearing === "function" ? map.getBearing() : 0,
         padding: padding || null,
       };
     };
@@ -1786,6 +1893,11 @@ function MapView({
           reuseClusters: nextBucket === currentZoomBucketRef.current,
           forceBucket: nextBucket,
         });
+      } else if (
+        shortestBearingDelta(getMapEffectiveBearing(map), lastWindowBearingRef.current) >=
+        WINDOW_REFRESH_BEARING_DEG
+      ) {
+        refreshViewportWindowRef.current?.();
       } else if (lastWindowCenterRef.current && currCenter) {
         const prevPx = map.project([lastWindowCenterRef.current.lng, lastWindowCenterRef.current.lat]);
         const currPx = map.project([currCenter.lng, currCenter.lat]);
@@ -2449,7 +2561,6 @@ function MapView({
           ]
             .filter(Boolean)
             .join(" ")}
-          data-side={!activeHoverNode.isBadge && (activeHoverNode.dx ?? 0) < -1 ? "left" : "right"}
           aria-hidden
         >
           <div key={activeHoverNode.key} className="pin-hover-label-card">

@@ -48,7 +48,7 @@ export class PinSnapTracker {
     nextMembership,
     projectFn,
     now,
-    { animate = true, reducedMotion = false, bounds = null } = {}
+    { animate = true, reducedMotion = false, bounds = null, transformOffset = null } = {}
   ) {
     this.generation += 1;
     const gen = this.generation;
@@ -68,6 +68,11 @@ export class PinSnapTracker {
       nextKeySet.add(nextNodes[i].key);
     }
 
+    const resolveOffset = (node) =>
+      typeof transformOffset === "function"
+        ? transformOffset(node)
+        : { dx: node.dx ?? 0, dy: node.dy ?? 0 };
+
     const disappearingBadges = [];
     for (let i = 0; i < (prevNodes?.length || 0); i += 1) {
       const pNode = prevNodes[i];
@@ -77,10 +82,11 @@ export class PinSnapTracker {
         const pt = projectFn(pNode.anchorLngLat);
         if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
           const activeSnap = this.sample(pNode.key, pNode.scale ?? 1, now);
+          const off = resolveOffset(pNode);
           disappearingBadges.push({
             node: pNode,
-            x: pt.x + (pNode.dx ?? 0) + activeSnap.dx,
-            y: pt.y + (pNode.dy ?? 0) + activeSnap.dy,
+            x: pt.x + off.dx + activeSnap.dx,
+            y: pt.y + off.dy + activeSnap.dy,
             scale: activeSnap.scale,
             opacity: activeSnap.opacity,
           });
@@ -94,8 +100,9 @@ export class PinSnapTracker {
 
       const anchor = projectFn(node.anchorLngLat);
       if (!anchor || !Number.isFinite(anchor.x) || !Number.isFinite(anchor.y)) continue;
-      const tx = anchor.x + (node.dx ?? 0);
-      const ty = anchor.y + (node.dy ?? 0);
+      const nextOff = resolveOffset(node);
+      const tx = anchor.x + nextOff.dx;
+      const ty = anchor.y + nextOff.dy;
       const targetScale = node.scale ?? 1;
 
       const prevNode = prevNodeByKey.get(node.key);
@@ -106,8 +113,9 @@ export class PinSnapTracker {
           this.tracks.delete(node.key);
           continue;
         }
-        const prevNowX = prevAnchorNow.x + (prevNode.dx ?? 0) + activeSnap.dx;
-        const prevNowY = prevAnchorNow.y + (prevNode.dy ?? 0) + activeSnap.dy;
+        const prevOff = resolveOffset(prevNode);
+        const prevNowX = prevAnchorNow.x + prevOff.dx + activeSnap.dx;
+        const prevNowY = prevAnchorNow.y + prevOff.dy + activeSnap.dy;
         const sdx = prevNowX - tx;
         const sdy = prevNowY - ty;
 
@@ -225,8 +233,9 @@ export class PinSnapTracker {
         continue;
       }
 
-      const prevNowX = prevAnchorNow.x + (prevNode.dx ?? 0) + activeSnap.dx;
-      const prevNowY = prevAnchorNow.y + (prevNode.dy ?? 0) + activeSnap.dy;
+      const prevOff = resolveOffset(prevNode);
+      const prevNowX = prevAnchorNow.x + prevOff.dx + activeSnap.dx;
+      const prevNowY = prevAnchorNow.y + prevOff.dy + activeSnap.dy;
       if (prevNowX < minX || prevNowX > maxX || prevNowY < minY || prevNowY > maxY) {
         this.tracks.delete(prevNode.key);
         this.livePositions.delete(prevNode.key);
