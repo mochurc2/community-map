@@ -8,6 +8,7 @@ import PinInfoPanel from './PinInfoPanel';
  */
 export function SubmitConfirmationModal({
   pin,
+  adminEmail,
   open,
   submitted = false,
   submitting,
@@ -77,6 +78,7 @@ export function SubmitConfirmationModal({
 
           <p className="status warning" style={{ margin: 0 }}>
             {expiryMessage}
+            {adminEmail && ` A link to edit your pin anytime will be sent to ${adminEmail}.`}
           </p>
 
           {errorMessage && <p className="status error">{errorMessage}</p>}

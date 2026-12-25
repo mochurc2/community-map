@@ -1,62 +1,93 @@
 import { forwardRef } from "react";
-import { X, Info, Plus, Filter, Pencil } from "lucide-react";
+import { X, Info, Plus, Search, Pencil } from "lucide-react";
+import { useBottomSheet } from "../hooks/useBottomSheet";
 
 const PANEL_ICONS = {
   info: { icon: <Info />, label: "About this map" },
   add: { icon: <Plus />, label: "Add your pin" },
-  filter: { icon: <Filter />, label: "Filter pins" },
+  filter: { icon: <Search />, label: "Search" },
   edit: { icon: <Pencil />, label: "Edit your pin" },
 };
 
 /**
  * Panel Component
  *
- * Reusable panel wrapper with header, title, and close button.
- * Handles panel placement and expansion state.
- *
- * @param {Object} props
- * @param {string} props.activePanel - Active panel type: 'info', 'add', or 'filter'
- * @param {string} props.placement - Panel placement: 'side' or 'bottom'
- * @param {boolean} props.showFullAddForm - Whether add form is expanded
- * @param {number} props.titleCardHeight - Height of title card for bottom placement
- * @param {Function} props.onClose - Close handler
- * @param {React.ReactNode} props.children - Panel content
+ * Reusable panel wrapper with header, title, close button, and optional
+ * draggable snap-point bottom sheet behavior on mobile.
  */
-function PanelBase({
-  activePanel,
-  placement,
-  showFullAddForm,
-  titleCardHeight,
-  offsetTop = 0,
-  onClose,
-  children,
-}, ref) {
+function PanelBase(
+  {
+    activePanel,
+    placement,
+    showFullAddForm,
+    titleCardHeight,
+    titleCardBottom = 0,
+    offsetTop = 0,
+    draggable = false,
+    defaultSnap = "half",
+    allowSwipeDismiss = true,
+    hideHeader = false,
+    sheetKey = "",
+    onClose,
+    children,
+  },
+  ref
+) {
   const panelTitle = PANEL_ICONS[activePanel];
+  const isSheet = placement === "bottom" && draggable;
 
-  const style =
-    placement === "bottom" && activePanel === "add" && showFullAddForm
-      ? { top: `${Math.max(titleCardHeight + 42, 150)}px` }
+  const { sheetStyle, isDragging, dragZoneProps, handleToggleSnap } = useBottomSheet({
+    enabled: isSheet,
+    sheetKey: sheetKey || `${activePanel}-${showFullAddForm ? "full" : "compact"}`,
+    defaultSnap,
+    topInset: titleCardBottom || titleCardHeight + 9,
+    allowSwipeDismiss,
+    onDismiss: onClose,
+  });
+
+  const style = isSheet
+    ? sheetStyle
+    : placement === "bottom" && activePanel === "add" && showFullAddForm
+      ? { top: `${Math.max(titleCardHeight + 18, 96)}px` }
       : offsetTop > 0
         ? { marginTop: `${offsetTop}px` }
         : undefined;
 
+  const headerContent = (
+    <div className="panel-top">
+      <div className="panel-title">
+        <div className="panel-icon">{panelTitle.icon}</div>
+        <h3>{panelTitle.label}</h3>
+      </div>
+      <button type="button" className="close-button" aria-label="Close" onClick={onClose}>
+        <X size={24} />
+      </button>
+    </div>
+  );
+
   return (
     <div
       className={`floating-panel ${placement} ${
-        activePanel === "add" && showFullAddForm ? "expanded" : ""
-      }`}
+        !isSheet && activePanel === "add" && showFullAddForm ? "expanded" : ""
+      } ${isSheet ? "is-sheet" : ""} ${isDragging ? "is-dragging" : ""}`}
       style={style}
       ref={ref}
     >
-      <div className="panel-top">
-        <div className="panel-title">
-          <div className="panel-icon">{panelTitle.icon}</div>
-          <h3>{panelTitle.label}</h3>
+      {isSheet ? (
+        <div className="sheet-header-zone" {...dragZoneProps}>
+          <button
+            type="button"
+            className="sheet-drag-handle"
+            aria-label="Resize panel"
+            onClick={handleToggleSnap}
+          >
+            <span className="sheet-drag-pill" aria-hidden="true" />
+          </button>
+          {!hideHeader && headerContent}
         </div>
-        <button type="button" className="close-button" aria-label="Close" onClick={onClose}>
-          <X size={24} />
-        </button>
-      </div>
+      ) : (
+        !hideHeader && headerContent
+      )}
       {children}
     </div>
   );

@@ -1,21 +1,48 @@
-import { Minus, Plus } from "lucide-react";
+import { LocateFixed, Minus, Plus } from "lucide-react";
 
 /**
  * ZoomControls Component
  *
- * Floating zoom in / zoom out buttons rendered in the lower-right corner
- * of the map on larger non-touch desktop/laptop screens.
+ * Floating Locate Me and zoom in / zoom out buttons rendered in the corner
+ * of the map across desktop and mobile screens.
  */
 export function ZoomControls({
   onZoomIn = () => {},
   onZoomOut = () => {},
   canZoomIn = true,
   canZoomOut = true,
+  onLocateMe = null,
+  locating = false,
+  style = undefined,
+  hidden = false,
 }) {
   const iconProps = { size: 18, strokeWidth: 1.8 };
 
   return (
-    <div className="zoom-controls" role="group" aria-label="Map zoom controls">
+    <div
+      className={`zoom-controls ${hidden ? "is-hidden" : ""}`}
+      style={style}
+      role="group"
+      aria-label="Map zoom and location controls"
+    >
+      {onLocateMe && (
+        <>
+          <button
+            type="button"
+            className="icon-pill icon-only zoom-control-button"
+            aria-label="Center map on my location"
+            title="Locate me"
+            onClick={onLocateMe}
+            disabled={locating}
+          >
+            <LocateFixed
+              {...iconProps}
+              className={locating ? "is-spinning" : ""}
+            />
+          </button>
+          <div className="zoom-controls-divider" aria-hidden="true" />
+        </>
+      )}
       <button
         type="button"
         className="icon-pill icon-only zoom-control-button"

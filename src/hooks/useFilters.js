@@ -12,18 +12,56 @@ export function useFilters() {
     genders: [],
     seeking: [],
     interest_tags: [],
+    contact_methods: [],
     ageRange: [MIN_AGE, MAX_AGE],
+    searchQuery: "",
   });
 
-  const filtersActive =
-    filters.genders.length > 0 ||
-    filters.seeking.length > 0 ||
-    filters.interest_tags.length > 0 ||
-    filters.ageRange[0] !== MIN_AGE ||
-    filters.ageRange[1] !== MAX_AGE;
+  const activeFilterCount =
+    filters.genders.length +
+    filters.seeking.length +
+    filters.interest_tags.length +
+    filters.contact_methods.length +
+    (filters.ageRange[0] !== MIN_AGE || filters.ageRange[1] !== MAX_AGE ? 1 : 0) +
+    ((filters.searchQuery || "").trim().length >= 2 ? 1 : 0);
+
+  const filtersActive = activeFilterCount > 0;
 
   const handleFilterChange = (field, value) => {
     setFilters((prev) => ({ ...prev, [field]: value }));
+  };
+
+  const addInterestFilter = (interestLabel) => {
+    const trimmed = (interestLabel || "").toString().trim();
+    if (!trimmed) return;
+    const targetKey = normalizeLabel(trimmed);
+    setFilters((prev) => {
+      if (prev.interest_tags.some((item) => normalizeLabel(item) === targetKey)) {
+        return prev;
+      }
+      return {
+        ...prev,
+        interest_tags: [...prev.interest_tags, trimmed],
+      };
+    });
+  };
+
+  const removeFilterChip = (type, value) => {
+    setFilters((prev) => {
+      if (type === "searchQuery") {
+        return { ...prev, searchQuery: "" };
+      }
+      if (type === "ageRange") {
+        return { ...prev, ageRange: [MIN_AGE, MAX_AGE] };
+      }
+      if (Array.isArray(prev[type])) {
+        return {
+          ...prev,
+          [type]: prev[type].filter((item) => item !== value),
+        };
+      }
+      return prev;
+    });
   };
 
   const handleAgeRangeChange = (index, value) => {
@@ -40,7 +78,14 @@ export function useFilters() {
   };
 
   const clearFilters = () =>
-    setFilters({ genders: [], seeking: [], interest_tags: [], ageRange: [MIN_AGE, MAX_AGE] });
+    setFilters({
+      genders: [],
+      seeking: [],
+      interest_tags: [],
+      contact_methods: [],
+      ageRange: [MIN_AGE, MAX_AGE],
+      searchQuery: "",
+    });
 
   const ageRangeStyle = useMemo(() => {
     const [minAge, maxAge] = filters.ageRange;
@@ -54,9 +99,12 @@ export function useFilters() {
   return {
     filters,
     filtersActive,
+    activeFilterCount,
     ageRangeStyle,
     handleFilterChange,
     handleAgeRangeChange,
+    addInterestFilter,
+    removeFilterChip,
     clearFilters,
   };
 }

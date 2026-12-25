@@ -4,35 +4,78 @@
 
 export const normalizeLabel = (label) => label?.toString().trim().toLowerCase();
 
-export const isBaseGenderLabel = (label) => {
-  const normalized = normalizeLabel(label);
-  return (
-    normalized === "man" ||
-    normalized === "men" ||
-    normalized === "woman" ||
-    normalized === "women" ||
-    normalized === "nonbinary" ||
-    normalized === "non-binary"
-  );
-};
-
-export const getCanonicalBaseGender = (label) => {
-  const normalized = normalizeLabel(label);
-  if (normalized === "man" || normalized === "men" || normalized === "male" || normalized === "m") return "Man";
-  if (normalized === "woman" || normalized === "women" || normalized === "female" || normalized === "f") return "Woman";
-  if (normalized === "nonbinary" || normalized === "non-binary" || normalized === "nb" || normalized === "enby") {
-    return "Non-binary";
-  }
-  return "";
-};
-
-export const isTransLabel = (label) => normalizeLabel(label)?.startsWith("trans");
+const WOMAN_REGEX = /\b(woman|women|female)\b/i;
+const MAN_REGEX = /\b(man|men|male)\b/i;
+const NONBINARY_REGEX = /\b(non[\s-]?binary|nb|enby)\b/i;
+const TRANS_REGEX = /\btrans\b|^trans[\s-]?/i;
 
 /**
- * Sanitize gender selection to enforce consistent structure:
- * - One base gender (Man/Woman/Non-binary)
- * - Trans modifier if selected
- * - Any extra custom selections
+ * Extract canonical base genders, trans modifier, and extra custom labels from
+ * a single string or array of strings (supports compound & multi-gender entries
+ * like "Trans Man", "Trans Woman", "Non-binary Woman", "Trans Non-binary", etc.).
+ */
+export const extractGenderAttributes = (rawValues) => {
+  const list = Array.isArray(rawValues) ? rawValues : rawValues ? [rawValues] : [];
+  const bases = [];
+  const baseSeen = new Set();
+  const extras = [];
+  const extraSeen = new Set();
+  let hasTrans = false;
+
+  const addBase = (label) => {
+    if (!baseSeen.has(label)) {
+      baseSeen.add(label);
+      bases.push(label);
+    }
+  };
+
+  for (const raw of list) {
+    const normalized = normalizeLabel(raw);
+    if (!normalized) continue;
+
+    let matched = false;
+
+    if (TRANS_REGEX.test(normalized) || normalized === "t" || normalized === "tm" || normalized === "tw") {
+      hasTrans = true;
+      matched = true;
+    }
+
+    if (NONBINARY_REGEX.test(normalized)) {
+      addBase("Non-binary");
+      matched = true;
+    }
+
+    if (WOMAN_REGEX.test(normalized) || normalized === "w" || normalized === "f" || normalized === "tw") {
+      addBase("Woman");
+      matched = true;
+    }
+
+    if (MAN_REGEX.test(normalized) || normalized === "m" || normalized === "tm") {
+      addBase("Man");
+      matched = true;
+    }
+
+    if (!matched && !extraSeen.has(normalized)) {
+      extraSeen.add(normalized);
+      extras.push(normalized);
+    }
+  }
+
+  return { bases, hasTrans, extras };
+};
+
+export const isBaseGenderLabel = (label) => extractGenderAttributes(label).bases.length > 0;
+
+export const getCanonicalBaseGender = (label) => {
+  const { bases } = extractGenderAttributes(label);
+  return bases[0] || "";
+};
+
+export const isTransLabel = (label) => extractGenderAttributes(label).hasTrans;
+
+/**
+ * Sanitize gender selection while preserving multi-gender identities
+ * (e.g. ["Non-binary", "Woman"], ["Trans", "Man"], etc.).
  */
 export const sanitizeGenderSelection = (next) => {
   const incoming = Array.isArray(next) ? next : [];
@@ -44,16 +87,13 @@ export const sanitizeGenderSelection = (next) => {
     return true;
   });
 
-  const baseCandidate = uniqueNext.find(isBaseGenderLabel);
-  const baseLabel = baseCandidate ? getCanonicalBaseGender(baseCandidate) : "";
-  const hasTrans = uniqueNext.some(isTransLabel);
+  const { bases, hasTrans } = extractGenderAttributes(uniqueNext);
+  const extras = uniqueNext.filter((gender) => {
+    const attrs = extractGenderAttributes(gender);
+    return attrs.bases.length === 0 && !attrs.hasTrans;
+  });
 
-  const extras = uniqueNext.filter(
-    (gender) => !isBaseGenderLabel(gender) && !isTransLabel(gender)
-  );
-
-  const sanitized = [];
-  if (baseLabel) sanitized.push(baseLabel);
+  const sanitized = [...bases];
   if (hasTrans) sanitized.push("Trans");
   sanitized.push(...extras);
   return sanitized;

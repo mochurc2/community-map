@@ -1,5 +1,6 @@
 import BubbleSelector from "./BubbleSelector";
 import EmojiSelector from "./EmojiSelector";
+import LocationSearchBar from "./LocationSearchBar";
 import { CONTACT_PLACEHOLDERS, EMOJI_CHOICES, MAX_AGE, MIN_AGE } from "../constants/constants";
 import { defaultExpiryDate, todayDateInput } from "../util";
 
@@ -33,6 +34,9 @@ export default function EditPinPanel({
   hasAdminEmail,
   willRequireModeration = true,
   initialPin,
+  panelPlacement = "side",
+  onStartPickLocation = null,
+  onSelectPlace = null,
 }) {
   const orderedContactOptions = contactOptionList || bubbleOptions?.contact_methods || [];
 
@@ -73,14 +77,38 @@ export default function EditPinPanel({
           <div className="label-heading">
             <span>Location</span>
             <p className="helper-text label-helper">
-              Tap the map to adjust. If you pick a new spot, we will randomize within ~1,500 ft to
-              protect your privacy; otherwise your pin stays where it is.
+              {panelPlacement === "bottom"
+                ? "Move your pin on the map if needed. New spots are randomized within ~1,500 ft to protect your privacy."
+                : "Tap the map to adjust. If you pick a new spot, we will randomize within ~1,500 ft to protect your privacy; otherwise your pin stays where it is."}
             </p>
           </div>
           <div className="location-chip-row">
             <span className="location-chip">{locationLabel}</span>
             <span className="location-chip subdued">{locationDetails}</span>
           </div>
+          {panelPlacement === "side" && onSelectPlace && (
+            <LocationSearchBar
+              inlineResults
+              onSelectPlace={onSelectPlace}
+              placeholder="Jump map to city or place..."
+            />
+          )}
+          {panelPlacement === "bottom" && onStartPickLocation && (
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={onStartPickLocation}
+              style={{
+                display: "inline-flex",
+                width: "fit-content",
+                padding: "0.45rem 0.75rem",
+                fontSize: "0.85rem",
+                marginTop: "0.25rem",
+              }}
+            >
+              Move pin on map
+            </button>
+          )}
         </div>
         {loading && <p className="status muted">Loading pin…</p>}
       </div>

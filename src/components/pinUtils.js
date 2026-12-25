@@ -1,55 +1,42 @@
-const normalize = (value) => value?.toString().trim().toLowerCase();
+import { extractGenderAttributes } from "../utils/genderUtils";
 
-const isMan = (value) => ["man", "men", "male", "m"].includes(value);
-const isWoman = (value) => ["woman", "women", "female", "f"].includes(value);
-const isNonBinary = (value) => ["nonbinary", "non-binary", "nb", "enby"].includes(value);
-
-const extractGenderDetails = (genders, fallbackGender) => {
-  const list = Array.isArray(genders) ? genders : genders ? [genders] : [];
-  const combined = fallbackGender ? [...list, fallbackGender] : list;
-
-  let base = "";
-  let hasTrans = false;
-
-  combined.forEach((value) => {
-    const normalized = normalize(value);
-    if (!normalized) return;
-
-    if (normalized.startsWith("trans")) {
-      hasTrans = true;
-      if (normalized.includes("man")) base = base || "man";
-      if (normalized.includes("wom")) base = base || "woman";
-      if (normalized.includes("non")) base = base || "non-binary";
-      return;
-    }
-
-    if (!base && isMan(normalized)) base = "man";
-    if (!base && isWoman(normalized)) base = "woman";
-    if (!base && isNonBinary(normalized)) base = "non-binary";
-  });
-
-  return { base, hasTrans, fallbackList: combined.filter(Boolean) };
+const BASE_ABBR_MAP = {
+  Man: "M",
+  Woman: "W",
+  "Non-binary": "NB",
 };
 
 export const getGenderAbbreviation = (genders, fallbackGender) => {
-  const { base, hasTrans } = extractGenderDetails(genders, fallbackGender);
+  const combined = []
+    .concat(Array.isArray(genders) ? genders : genders ? [genders] : [])
+    .concat(fallbackGender ? [fallbackGender] : []);
+  const { bases, hasTrans } = extractGenderAttributes(combined);
 
-  if (base === "non-binary") return "NB";
-  if (base === "man") return hasTrans ? "TM" : "M";
-  if (base === "woman") return hasTrans ? "TW" : "W";
-  return hasTrans ? "T" : "";
+  if (bases.length === 0) {
+    return hasTrans ? "T" : "";
+  }
+
+  const abbr = bases.map((b) => BASE_ABBR_MAP[b] || b).join("/");
+  return hasTrans ? `T${abbr}` : abbr;
 };
 
 export const getGenderList = (genders, fallbackGender) => {
-  const { base, hasTrans, fallbackList } = extractGenderDetails(genders, fallbackGender);
+  const combined = []
+    .concat(Array.isArray(genders) ? genders : genders ? [genders] : [])
+    .concat(fallbackGender ? [fallbackGender] : [])
+    .filter(Boolean);
+  const { bases, hasTrans } = extractGenderAttributes(combined);
 
-  if (base) {
-    const baseLabel = base === "man" ? "Man" : base === "woman" ? "Woman" : "Non-binary";
-    const prefix = hasTrans ? "Trans " : "";
-    return [`${prefix}${baseLabel}`];
+  if (bases.length === 1) {
+    return [hasTrans ? `Trans ${bases[0]}` : bases[0]];
   }
 
-  if (fallbackList.length > 0) return [fallbackList[0]];
+  if (bases.length > 1) {
+    return hasTrans ? ["Trans", ...bases] : bases;
+  }
+
+  if (hasTrans) return ["Trans"];
+  if (combined.length > 0) return [combined[0]];
   return [];
 };
 
@@ -470,6 +457,226 @@ export const buildContactLink = (channel, rawValue) => {
     }
   }
 };
+
+const EARTH_RADIUS_KM = 6371;
+
+export const calculateDistanceKm = (lat1, lng1, lat2, lng2) => {
+  if (
+    !Number.isFinite(lat1) ||
+    !Number.isFinite(lng1) ||
+    !Number.isFinite(lat2) ||
+    !Number.isFinite(lng2)
+  ) {
+    return Infinity;
+  }
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return EARTH_RADIUS_KM * c;
+};
+
+const usesMilesLocale = () => {
+  if (typeof navigator === "undefined" || !navigator.language) return true;
+  const lang = navigator.language.toLowerCase();
+  return (
+    lang.startsWith("en-us") ||
+    lang.startsWith("en-gb") ||
+    lang.startsWith("en-lr") ||
+    lang.startsWith("en-mm")
+  );
+};
+
+export const formatApproxDistance = (distanceKm) => {
+  if (!Number.isFinite(distanceKm) || distanceKm < 0) return "";
+  const inMiles = usesMilesLocale();
+  const value = inMiles ? distanceKm * 0.621371 : distanceKm;
+  const unit = inMiles ? "mi" : "km";
+  if (value < 1) return `< 1 ${unit}`;
+  if (value < 10) return `~${value.toFixed(1)} ${unit}`;
+  return `~${Math.round(value).toLocaleString()} ${unit}`;
+};
+
+const extractPinSearchFields = (
+  pin,
+  { isInterestApproved = null, getApprovedInterestLabel = null } = {}
+) => {
+  const nickname = (pin.nickname || "").toString().trim();
+  const locationText = [pin.city, pin.state_province, pin.country || pin.country_code]
+    .filter(Boolean)
+    .join(", ");
+
+  const rawInterests = Array.isArray(pin.interest_tags) ? pin.interest_tags : [];
+  const approvedInterests = [];
+  const seenInterests = new Set();
+  for (const rawTag of rawInterests) {
+    const tag = rawTag?.toString?.().trim();
+    if (!tag) continue;
+    if (isInterestApproved && !isInterestApproved(tag)) continue;
+    const canonical = getApprovedInterestLabel ? getApprovedInterestLabel(tag) || tag : tag;
+    const key = canonical.toLowerCase();
+    if (seenInterests.has(key)) continue;
+    seenInterests.add(key);
+    approvedInterests.push(canonical);
+  }
+
+  const note = (pin.note || "").toString().trim();
+
+  // Never include private metadata keys (e.g. __admin_email)
+  const publicContacts = Object.entries(pin.contact_methods || {})
+    .filter(([channel, value]) => !channel.startsWith("__") && value)
+    .map(([channel, value]) => ({
+      channel: channel.toString().trim(),
+      value: value.toString().trim(),
+    }));
+
+  const genderList = getGenderList(pin.genders, pin.gender_identity);
+  const genderAbbr = getGenderAbbreviation(pin.genders, pin.gender_identity);
+  const ageText = pin.age ? String(pin.age) : "";
+
+  const haystack = [
+    nickname,
+    locationText,
+    approvedInterests.join(" "),
+    note,
+    publicContacts.map((c) => `${c.channel} ${c.value}`).join(" "),
+    genderList.join(" "),
+    ageText,
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  return {
+    nickname,
+    locationText,
+    approvedInterests,
+    note,
+    publicContacts,
+    genderAbbr,
+    haystack,
+  };
+};
+
+export const matchesPinSearchQuery = (pin, query, options = {}) => {
+  const trimmed = (query || "").toString().trim();
+  if (trimmed.length < 2) return true;
+  if (!pin) return false;
+  const tokens = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+  const { haystack } = extractPinSearchFields(pin, options);
+  return tokens.every((token) => haystack.includes(token));
+};
+
+export const searchPins = (
+  pins,
+  query,
+  { isInterestApproved = null, getApprovedInterestLabel = null, limit = 8 } = {}
+) => {
+  const trimmed = (query || "").toString().trim();
+  if (trimmed.length < 2) return { matches: [], total: 0 };
+
+  const fullLower = trimmed.toLowerCase();
+  const tokens = fullLower.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return { matches: [], total: 0 };
+
+  const results = [];
+
+  for (const pin of pins || []) {
+    if (!pin) continue;
+
+    const {
+      nickname,
+      locationText,
+      approvedInterests,
+      note,
+      publicContacts,
+      genderAbbr,
+      haystack,
+    } = extractPinSearchFields(pin, { isInterestApproved, getApprovedInterestLabel });
+
+    if (!tokens.every((token) => haystack.includes(token))) continue;
+
+    const nicknameLower = nickname.toLowerCase();
+    const locationLower = locationText.toLowerCase();
+    const noteLower = note.toLowerCase();
+
+    let score = 0;
+    if (nicknameLower === fullLower) {
+      score += 120;
+    } else if (nicknameLower.startsWith(fullLower)) {
+      score += 80;
+    } else if (nicknameLower.includes(fullLower)) {
+      score += 55;
+    } else if (tokens.some((token) => nicknameLower.includes(token))) {
+      score += 25;
+    }
+
+    const matchedInterest =
+      approvedInterests.find((interest) =>
+        tokens.some((token) => interest.toLowerCase().includes(token))
+      ) || null;
+    if (matchedInterest) score += 35;
+
+    const matchedLocation = tokens.some((token) => locationLower.includes(token));
+    if (matchedLocation) score += 30;
+
+    let noteSnippet = null;
+    const matchedNoteToken = tokens.find((token) => noteLower.includes(token));
+    if (matchedNoteToken) {
+      score += 20;
+      const idx = noteLower.indexOf(matchedNoteToken);
+      const start = Math.max(0, idx - 22);
+      const end = Math.min(note.length, idx + matchedNoteToken.length + 38);
+      const prefix = start > 0 ? "…" : "";
+      const suffix = end < note.length ? "…" : "";
+      noteSnippet = `${prefix}${note.slice(start, end).trim()}${suffix}`;
+    }
+
+    const matchedContact =
+      publicContacts.find((c) =>
+        tokens.some(
+          (token) =>
+            c.channel.toLowerCase().includes(token) ||
+            c.value.toLowerCase().includes(token)
+        )
+      ) || null;
+    if (matchedContact) score += 15;
+
+    let matchHint = null;
+    if (matchedInterest) {
+      matchHint = `Interest: ${matchedInterest}`;
+    } else if (matchedContact) {
+      matchHint = `Contact: ${matchedContact.channel}`;
+    } else if (noteSnippet && !nicknameLower.includes(fullLower) && !matchedLocation) {
+      matchHint = noteSnippet;
+    }
+
+    results.push({
+      pin,
+      score,
+      nickname: nickname || "Unnamed pin",
+      age: pin.age,
+      genderAbbr,
+      locationText,
+      matchHint,
+    });
+  }
+
+  results.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return a.nickname.localeCompare(b.nickname);
+  });
+
+  return {
+    matches: results.slice(0, limit),
+    total: results.length,
+  };
+};
+
+export { searchPlaces } from "../utils/placeSearch";
 
 export const reverseGeocode = async (lat, lng, signal) => {
   const response = await fetch(

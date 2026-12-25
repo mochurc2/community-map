@@ -18,7 +18,12 @@ import {
   GLOBE_CLUSTER_MAX_ZOOM,
   GLOBE_SPHERE_MAX_ZOOM,
 } from "../mapConstants";
-import { quantizeZoom, buildDeterministicClusters } from "../map/clustering";
+import {
+  quantizeZoom,
+  buildDeterministicClusters,
+  projectToWorldPx,
+  unprojectFromWorldPx,
+} from "../map/clustering";
 import { layoutClustersOnHexLattice } from "../map/honeycombLayout";
 import { computeDeclutteredLabels } from "../map/labelDeclutter";
 import { PinSnapTracker } from "../map/pinAnimator";
@@ -35,10 +40,14 @@ const PENDING_RADIUS_FEET = 1500;
 const EARTH_RADIUS_METERS = 6378137;
 const CIRCLE_STEPS = 90;
 const MAP_CLICK_TARGET_ZOOM = 15.5;
-const CITY_OVERVIEW_ZOOM = 12.3;
+const CITY_OVERVIEW_ZOOM = 10.5;
+const CLUSTER_FIT_MARGIN_DESKTOP_PX = 36;
+const CLUSTER_FIT_MARGIN_MOBILE_PX = 24;
+const PIN_VISIBLE_EDGE_MARGIN_PX = 56;
+const PIN_NEAR_VIEWPORT_PAD_PX = 120;
+const ZERO_PADDING = { top: 0, bottom: 0, left: 0, right: 0 };
 const DEFAULT_FALLBACK_CENTER = [12, 23];
 const DEFAULT_FALLBACK_ZOOM = 3.3;
-const GEOLOCATION_VIEW_ZOOM = 4.8;
 const MIN_MAP_ZOOM = 2;
 const MAX_MAP_ZOOM = 17;
 const MAX_BASEMAP_SOURCE_ZOOM = 14;
@@ -99,8 +108,6 @@ const buildDefaultCameraState = () => ({
   padding: null,
 });
 
-const GEOLOCATION_TIMEOUT_MS = 4500;
-const GEOLOCATION_MAX_AGE_MS = 10 * 60 * 1000;
 const RECENT_APPROVAL_WINDOW_MS = 12 * 60 * 60 * 1000;
 const BOUNCE_INTERVAL_MS = 20000;
 const BOUNCE_DURATION_MS = 900;
@@ -412,6 +419,101 @@ const clampLngLatToBounds = (lng, lat, bounds = LAND_BOUNDS_COORDS) => ({
   lat: clampValue(lat, bounds?.[0]?.[1] ?? -90, bounds?.[1]?.[1] ?? 90),
 });
 
+const hasBoundsSpan = (bounds) =>
+  Boolean(
+    bounds &&
+      Array.isArray(bounds) &&
+      bounds.length === 2 &&
+      (Math.abs(bounds[1][0] - bounds[0][0]) > 1e-4 ||
+        Math.abs(bounds[1][1] - bounds[0][1]) > 1e-4)
+  );
+
+/**
+ * Compute exact Web Mercator fit camera for bounds inside the container minus targetPadding
+ * (immune to MapLibre's cameraForBounds double-counting of map.getPadding()).
+ */
+const fitBoundsMercator = (map, bounds, targetPadding, { margin = 32, maxZoom = MAX_MAP_ZOOM, fallbackCenter = null } = {}) => {
+  const mapMaxZoom = map?.getMaxZoom?.() || MAX_MAP_ZOOM;
+  const effectiveMaxZoom = Math.min(mapMaxZoom, maxZoom);
+  if (!hasBoundsSpan(bounds)) {
+    return {
+      center: fallbackCenter,
+      zoom: effectiveMaxZoom,
+    };
+  }
+
+  const [[minLng, minLat], [maxLng, maxLat]] = bounds;
+  // Guard antimeridian-spanning bounds.
+  if (Math.abs(maxLng - minLng) > 180) {
+    return {
+      center: fallbackCenter,
+      zoom: Math.min(effectiveMaxZoom, 10.5),
+    };
+  }
+
+  const container = map?.getContainer?.();
+  const width = container?.clientWidth || (typeof window !== "undefined" ? window.innerWidth : 1024);
+  const height = container?.clientHeight || (typeof window !== "undefined" ? window.innerHeight : 768);
+  const pad = normalizePadding(targetPadding);
+  const usableWidth = Math.max(140, width - pad.left - pad.right - margin * 2);
+  const usableHeight = Math.max(140, height - pad.top - pad.bottom - margin * 2);
+
+  const nw = projectToWorldPx(minLng, maxLat, 1);
+  const se = projectToWorldPx(maxLng, minLat, 1);
+  const spanX = Math.abs(se.wx - nw.wx);
+  const spanY = Math.abs(se.wy - nw.wy);
+
+  if (spanX < 1e-7 && spanY < 1e-7) {
+    return {
+      center: fallbackCenter || [minLng, minLat],
+      zoom: effectiveMaxZoom,
+    };
+  }
+
+  const zx = spanX > 1e-7 ? Math.log2(usableWidth / (512 * spanX)) : effectiveMaxZoom;
+  const zy = spanY > 1e-7 ? Math.log2(usableHeight / (512 * spanY)) : effectiveMaxZoom;
+  const fitZoom = clampValue(Math.min(zx, zy), MIN_MAP_ZOOM, effectiveMaxZoom);
+  const center = unprojectFromWorldPx((nw.wx + se.wx) / 2, (nw.wy + se.wy) / 2, 1);
+
+  return { center, zoom: fitZoom };
+};
+
+const isPointInViewport = (map, lngLat, padPx = PIN_NEAR_VIEWPORT_PAD_PX) => {
+  const container = map?.getContainer?.();
+  const width = container?.clientWidth || 0;
+  const height = container?.clientHeight || 0;
+  if (width < 20 || height < 20) return false;
+
+  const pt = map.project(lngLat);
+  if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return false;
+
+  return (
+    pt.x >= -padPx &&
+    pt.x <= width + padPx &&
+    pt.y >= -padPx &&
+    pt.y <= height + padPx
+  );
+};
+
+const isPointComfortablyVisible = (map, lngLat, targetPadding, margin = PIN_VISIBLE_EDGE_MARGIN_PX) => {
+  const container = map?.getContainer?.();
+  const width = container?.clientWidth || 0;
+  const height = container?.clientHeight || 0;
+  if (width < 20 || height < 20) return false;
+
+  const pt = map.project(lngLat);
+  if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return false;
+
+  const pad = normalizePadding(targetPadding);
+  const left = pad.left + margin;
+  const right = width - pad.right - margin;
+  const top = pad.top + margin;
+  const bottom = height - pad.bottom - margin;
+
+  if (right <= left || bottom <= top) return false;
+  return pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom;
+};
+
 const normalizePadding = (padding) => {
   const source = padding || {};
   return {
@@ -433,17 +535,21 @@ const paddingEquals = (a, b, epsilon = 0.25) => {
   );
 };
 
-const cameraMatches = (map, destination, zoom, padding) => {
+const cameraMatches = (map, destination, zoom, padding, bearing) => {
   if (!map || !destination) return false;
   const currentCenter = map.getCenter();
   const currentZoom = map.getZoom();
   const currentPadding = map.getPadding ? map.getPadding() : null;
+  const currentBearing = typeof map.getBearing === "function" ? map.getBearing() : 0;
   const epsilonCenter = 1e-6;
   const epsilonZoom = 0.01;
+  const bearingMatches =
+    typeof bearing !== "number" || shortestBearingDelta(currentBearing, bearing) <= 0.1;
   return (
     Math.abs(currentCenter.lng - destination[0]) <= epsilonCenter &&
     Math.abs(currentCenter.lat - destination[1]) <= epsilonCenter &&
     Math.abs(currentZoom - zoom) <= epsilonZoom &&
+    bearingMatches &&
     paddingEquals(currentPadding, padding)
   );
 };
@@ -626,7 +732,12 @@ function MapView({
   pendingLocation,
   pendingIcon,
   selectedPinId,
+  pinCloseRestoreToken = 0,
   enableAddMode = false,
+  crosshairMode = false,
+  crosshairIcon = "📍",
+  onCrosshairLocationChange = null,
+  crosshairRadiusLocation = null,
   panelPlacement = "side",
   titleCardBounds = { top: 0, bottom: 0, height: 0 },
   pinPanelBounds = null,
@@ -645,8 +756,16 @@ function MapView({
   const onMapReadyRef = useRef(onMapReady);
   const onMapErrorRef = useRef(onMapError);
   const enableAddModeRef = useRef(enableAddMode);
+  const crosshairModeRef = useRef(crosshairMode);
+  const onCrosshairLocationChangeRef = useRef(onCrosshairLocationChange);
+  const titleCardBoundsRef = useRef(titleCardBounds);
+  const activePanelBoundsRef = useRef(activePanelBounds);
+  const pinPanelBoundsRef = useRef(pinPanelBounds);
   const lastAddFocusLocationRef = useRef(null);
   const lastAddFocusPaddingRef = useRef(null);
+
+  const [crosshairPos, setCrosshairPos] = useState(null);
+  const [isCrosshairMoving, setIsCrosshairMoving] = useState(false);
 
   const [mapLoaded, setMapLoaded] = useState(false);
   const [mapError, setMapError] = useState(null);
@@ -702,10 +821,13 @@ function MapView({
 
   const isMountedRef = useRef(true);
   const lastEasedPinIdRef = useRef(null);
+  const previousCameraBeforePinRef = useRef(null);
+  const snapshottedPinIdRef = useRef(null);
+  const justFocusedClusterRef = useRef(false);
+  const lastPinCloseRestoreTokenRef = useRef(pinCloseRestoreToken);
   const lastCameraRef = useRef(buildDefaultCameraState());
   const currentStyleKeyRef = useRef(null);
   const cameraEaseFrameRef = useRef(null);
-  const geolocationAttemptedRef = useRef(false);
   const bounceTimersRef = useRef(new Map());
   const bounceWaveTimeoutsRef = useRef(new Set());
   const bounceWaveTriggeredRef = useRef(false);
@@ -756,7 +878,73 @@ function MapView({
 
   useEffect(() => {
     enableAddModeRef.current = enableAddMode;
+    if (enableAddMode) {
+      setHoveredNodeKey(null);
+      setFocusedNodeKey(null);
+    }
+    syncTransformsRef.current?.();
   }, [enableAddMode]);
+
+  useEffect(() => {
+    crosshairModeRef.current = crosshairMode;
+    if (!crosshairMode) {
+      setIsCrosshairMoving(false);
+    }
+  }, [crosshairMode]);
+
+  useEffect(() => {
+    onCrosshairLocationChangeRef.current = onCrosshairLocationChange;
+  }, [onCrosshairLocationChange]);
+
+  useEffect(() => {
+    titleCardBoundsRef.current = titleCardBounds;
+  }, [titleCardBounds]);
+
+  useEffect(() => {
+    activePanelBoundsRef.current = activePanelBounds;
+  }, [activePanelBounds]);
+
+  useEffect(() => {
+    pinPanelBoundsRef.current = pinPanelBounds;
+  }, [pinPanelBounds]);
+
+  const getCrosshairScreenPoint = useCallback((map) => {
+    const container = map?.getContainer?.();
+    const width = container?.clientWidth || 0;
+    const height = container?.clientHeight || 0;
+    const topBound = Math.max(0, titleCardBoundsRef.current?.bottom || 0);
+    const panelTop = activePanelBoundsRef.current?.top ?? pinPanelBoundsRef.current?.top;
+    const bottomBound =
+      typeof panelTop === "number" && panelTop > topBound + 60
+        ? panelTop
+        : Math.round(height * 0.72);
+    const minY = topBound + 30;
+    const maxY = Math.max(minY, bottomBound - 30);
+    return {
+      x: width / 2,
+      y: clampValue((topBound + bottomBound) / 2, minY, maxY),
+      topBound,
+      bottomBound,
+      containerHeight: height,
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!mapLoaded || typeof window === "undefined" || !window.visualViewport) return undefined;
+    let rafId = null;
+    const handleVisualViewportResize = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        mapRef.current?.resize();
+      });
+    };
+    window.visualViewport.addEventListener("resize", handleVisualViewportResize);
+    return () => {
+      window.visualViewport.removeEventListener("resize", handleVisualViewportResize);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [mapLoaded]);
 
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
@@ -767,56 +955,6 @@ function MapView({
   useEffect(() => {
     const canvas = document.createElement("canvas");
     measureContextRef.current = canvas.getContext("2d");
-  }, []);
-
-  useEffect(() => {
-    if (geolocationAttemptedRef.current) return undefined;
-    geolocationAttemptedRef.current = true;
-
-    if (typeof window === "undefined" || typeof navigator === "undefined" || !navigator.geolocation) {
-      return undefined;
-    }
-
-    let cancelled = false;
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        if (cancelled) return;
-        const { lng, lat } = clampLngLatToBounds(
-          Number(position.coords.longitude),
-          Number(position.coords.latitude),
-          LAND_BOUNDS_COORDS
-        );
-        const nextCamera = {
-          center: [lng, lat],
-          zoom: Math.min(GEOLOCATION_VIEW_ZOOM, MAX_MAP_ZOOM),
-          padding: null,
-        };
-        lastCameraRef.current = nextCamera;
-        const map = mapRef.current;
-        if (map) {
-          map.easeTo({
-            center: nextCamera.center,
-            zoom: nextCamera.zoom,
-            duration: 900,
-            essential: true,
-          });
-        }
-      },
-      (error) => {
-        if (import.meta.env.DEV) {
-          console.debug("[MapView] geolocation unavailable", error);
-        }
-      },
-      {
-        enableHighAccuracy: false,
-        maximumAge: GEOLOCATION_MAX_AGE_MS,
-        timeout: GEOLOCATION_TIMEOUT_MS,
-      }
-    );
-
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
   const ensureEmojiImage = useCallback(async (emoji) => {
@@ -1001,12 +1139,17 @@ function MapView({
   }, [selectedPinId]);
 
   const requestCameraEase = useCallback(
-    ({ center, zoom, padding, duration, easing, force = false }) => {
+    ({ center, zoom, bearing, padding, duration, easing, force = false }) => {
       const map = mapRef.current;
       if (!map || !center || typeof zoom !== "number") return;
       const normalizedPadding = normalizePadding(padding);
-      if (!force && cameraMatches(map, center, zoom, normalizedPadding)) {
-        lastCameraRef.current = { center, zoom, padding: normalizedPadding };
+      if (!force && cameraMatches(map, center, zoom, normalizedPadding, bearing)) {
+        lastCameraRef.current = {
+          center,
+          zoom,
+          bearing: typeof bearing === "number" ? bearing : lastCameraRef.current?.bearing || 0,
+          padding: normalizedPadding,
+        };
         return;
       }
       if (cameraEaseFrameRef.current) {
@@ -1018,11 +1161,17 @@ function MapView({
         map.easeTo({
           center,
           zoom,
+          ...(typeof bearing === "number" ? { bearing } : {}),
           duration,
           easing,
           ...(normalizedPadding ? { padding: normalizedPadding } : {}),
         });
-        lastCameraRef.current = { center, zoom, padding: normalizedPadding };
+        lastCameraRef.current = {
+          center,
+          zoom,
+          bearing: typeof bearing === "number" ? bearing : lastCameraRef.current?.bearing || 0,
+          padding: normalizedPadding,
+        };
       });
     },
     []
@@ -1190,7 +1339,7 @@ function MapView({
 
       const transform = `translate3d(${(x - PIN_RADIUS).toFixed(2)}px, ${(y - PIN_RADIUS).toFixed(2)}px, 0) scale(${finalScale.toFixed(3)})`;
       const opacity = finalOpacity.toFixed(3);
-      const pointerEvents = !isExiting && finalOpacity > 0.08 ? "auto" : "none";
+      const pointerEvents = !isExiting && !enableAddModeRef.current && finalOpacity > 0.08 ? "auto" : "none";
 
       const prev = styleCacheMap.get(node.key);
       if (!prev || prev.transform !== transform) {
@@ -1908,6 +2057,12 @@ function MapView({
       syncTransformsRef.current?.();
     };
 
+    const handleMoveStart = () => {
+      if (crosshairModeRef.current) {
+        setIsCrosshairMoving(true);
+      }
+    };
+
     const handleMoveEnd = () => {
       recordCamera();
       const liveZoom = map.getZoom();
@@ -1942,6 +2097,14 @@ function MapView({
         refreshViewportWindowRef.current?.();
       }
       syncTransformsRef.current?.();
+
+      if (crosshairModeRef.current) {
+        setIsCrosshairMoving(false);
+        const pt = getCrosshairScreenPoint(map);
+        const rawLngLat = map.unproject([pt.x, pt.y]);
+        const clamped = clampLngLatToBounds(rawLngLat.lng, rawLngLat.lat, LAND_BOUNDS_COORDS);
+        onCrosshairLocationChangeRef.current?.({ lat: clamped.lat, lng: clamped.lng });
+      }
     };
 
     const handleResize = () => {
@@ -1978,6 +2141,7 @@ function MapView({
       setMapErrorMessage(evt?.error?.message || "Map could not load");
     });
 
+    map.on("movestart", handleMoveStart);
     map.on("move", handleMoveOrZoom);
     map.on("moveend", handleMoveEnd);
     map.on("resize", handleResize);
@@ -1986,11 +2150,30 @@ function MapView({
     map.on("click", (e) => {
       if (!enableAddModeRef.current) return;
       if (e.originalEvent?.target?.closest?.(".pin-node")) return;
+      if (crosshairModeRef.current) {
+        const pt = getCrosshairScreenPoint(map);
+        const padding = {
+          top: pt.topBound,
+          bottom: Math.max(0, pt.containerHeight - pt.bottomBound),
+          left: 0,
+          right: 0,
+        };
+        const currentZoom = map.getZoom();
+        const targetZoom = Math.max(currentZoom, Math.min(currentZoom + 1.5, 13));
+        map.easeTo({
+          center: [e.lngLat.lng, e.lngLat.lat],
+          zoom: targetZoom,
+          padding,
+          duration: 350,
+        });
+        return;
+      }
       if (onMapClickRef.current) {
         onMapClickRef.current(e.lngLat);
       }
     });
   }, [
+    getCrosshairScreenPoint,
     resolvedStyle,
     installCustomLayers,
     projectionName,
@@ -2096,6 +2279,37 @@ function MapView({
     recomputeTopology({ animate: true, reuseClusters: true });
   }, [selectedPinId, combinedPins, mapLoaded, recomputeTopology]);
 
+  // Position the center crosshair and emit the initial unprojected spot.
+  useEffect(() => {
+    if (!crosshairMode || !mapLoaded) {
+      return undefined;
+    }
+    const map = mapRef.current;
+    if (!map) return undefined;
+
+    const rafId = requestAnimationFrame(() => {
+      const pt = getCrosshairScreenPoint(map);
+      setCrosshairPos((prev) => {
+        if (prev && Math.abs(prev.x - pt.x) < 1 && Math.abs(prev.y - pt.y) < 1) {
+          return prev;
+        }
+        return { x: pt.x, y: pt.y };
+      });
+      const rawLngLat = map.unproject([pt.x, pt.y]);
+      const clamped = clampLngLatToBounds(rawLngLat.lng, rawLngLat.lat, LAND_BOUNDS_COORDS);
+      onCrosshairLocationChangeRef.current?.({ lat: clamped.lat, lng: clamped.lng });
+    });
+
+    return () => cancelAnimationFrame(rafId);
+  }, [
+    crosshairMode,
+    mapLoaded,
+    titleCardBounds?.bottom,
+    activePanelBounds?.top,
+    pinPanelBounds?.top,
+    getCrosshairScreenPoint,
+  ]);
+
   // Pending add-pin layer updates.
   useEffect(() => {
     if (!mapLoaded) return;
@@ -2108,10 +2322,18 @@ function MapView({
       const radiusSource = map.getSource("pending-radius");
       if (!pendingSource || !radiusSource) return;
 
-      if (!pendingLocation) {
+      const radiusTarget = pendingLocation || crosshairRadiusLocation;
+      if (!radiusTarget) {
         const empty = { type: "FeatureCollection", features: [] };
         pendingSource.setData(empty);
         radiusSource.setData(empty);
+        return;
+      }
+
+      radiusSource.setData(buildCircleFeatureCollection(radiusTarget, PENDING_RADIUS_FEET));
+
+      if (!pendingLocation) {
+        pendingSource.setData({ type: "FeatureCollection", features: [] });
         return;
       }
 
@@ -2119,7 +2341,6 @@ function MapView({
       await ensureEmojiImage(iconToUse);
       if (cancelled) return;
 
-      radiusSource.setData(buildCircleFeatureCollection(pendingLocation, PENDING_RADIUS_FEET));
       pendingSource.setData({
         type: "FeatureCollection",
         features: [
@@ -2141,7 +2362,7 @@ function MapView({
     return () => {
       cancelled = true;
     };
-  }, [pendingLocation, pendingIcon, mapLoaded, ensureEmojiImage]);
+  }, [pendingLocation, crosshairRadiusLocation, pendingIcon, mapLoaded, ensureEmojiImage]);
 
   const computePadding = useCallback(() => {
     const map = mapRef.current;
@@ -2239,13 +2460,64 @@ function MapView({
 
   useEffect(() => {
     if (!mapLoaded) return;
+    const map = mapRef.current;
+    if (!map) return;
+
     if (selectedPinId === null || selectedPinId === undefined) {
       lastEasedPinIdRef.current = null;
+      snapshottedPinIdRef.current = null;
+      justFocusedClusterRef.current = false;
+      const shouldRestore = pinCloseRestoreToken !== lastPinCloseRestoreTokenRef.current;
+      lastPinCloseRestoreTokenRef.current = pinCloseRestoreToken;
+
+      const prevCamera = previousCameraBeforePinRef.current;
+      previousCameraBeforePinRef.current = null;
+
+      if (shouldRestore && prevCamera) {
+        requestCameraEase({
+          center: prevCamera.center,
+          zoom: prevCamera.zoom,
+          bearing: prevCamera.bearing,
+          padding: ZERO_PADDING,
+          duration: smoothDuration(map.getZoom(), prevCamera.zoom),
+          easing: easeInOut,
+          force: false,
+        });
+      }
       return;
     }
 
-    const map = mapRef.current;
-    if (!map) return;
+    lastPinCloseRestoreTokenRef.current = pinCloseRestoreToken;
+
+    // Snapshot the map's view right before easing to each newly selected pin
+    // (guarded per selectedPinId so mobile sheet measurement or pin refreshes don't overwrite it).
+    if (snapshottedPinIdRef.current !== selectedPinId) {
+      const currentPadding = normalizePadding(map.getPadding?.());
+      const hasPadding =
+        currentPadding.top !== 0 ||
+        currentPadding.bottom !== 0 ||
+        currentPadding.left !== 0 ||
+        currentPadding.right !== 0;
+      let snapCenter = map.getCenter();
+      if (hasPadding) {
+        const container = map.getContainer?.();
+        if (container && container.clientWidth > 0 && container.clientHeight > 0) {
+          const unproj = map.unproject([
+            container.clientWidth / 2,
+            container.clientHeight / 2,
+          ]);
+          if (unproj && Number.isFinite(unproj.lng) && Number.isFinite(unproj.lat)) {
+            snapCenter = unproj;
+          }
+        }
+      }
+      previousCameraBeforePinRef.current = {
+        center: [snapCenter.lng, snapCenter.lat],
+        zoom: map.getZoom(),
+        bearing: typeof map.getBearing === "function" ? map.getBearing() : 0,
+      };
+      snapshottedPinIdRef.current = selectedPinId;
+    }
 
     const isMobile = panelPlacement === "bottom";
     const padding = computePadding();
@@ -2260,19 +2532,77 @@ function MapView({
       return;
     }
 
-    const destination = [selectedPin.lng, selectedPin.lat];
-    const targetZoom = Math.min(map.getMaxZoom() || MAX_MAP_ZOOM, CITY_OVERVIEW_ZOOM);
+    const currentZoom = map.getZoom();
+    const maxZoom = map.getMaxZoom() || MAX_MAP_ZOOM;
+    const pinCluster = clustersRef.current.find((cluster) =>
+      cluster?.pins?.some((pin) => pin.id === selectedPinId)
+    );
+    const isInCluster = Boolean(pinCluster && pinCluster.pins.length > 1);
+
     lastEasedPinIdRef.current = selectedPinId;
 
+    if (isInCluster) {
+      const margin = isMobile ? CLUSTER_FIT_MARGIN_MOBILE_PX : CLUSTER_FIT_MARGIN_DESKTOP_PX;
+      const fallbackCenter = pinCluster.denseLngLat || pinCluster.anchorLngLat || [selectedPin.lng, selectedPin.lat];
+      const fit = fitBoundsMercator(map, pinCluster.bounds, padding, {
+        margin,
+        maxZoom: Math.min(maxZoom, CITY_OVERVIEW_ZOOM),
+        fallbackCenter,
+      });
+      const targetZoom = Math.min(maxZoom, Math.max(currentZoom, fit.zoom));
+      justFocusedClusterRef.current = true;
+      requestCameraEase({
+        center: fit.center || fallbackCenter,
+        zoom: targetZoom,
+        padding: padding ? normalizePadding(padding) : undefined,
+        duration: smoothDuration(currentZoom, targetZoom),
+        easing: easeInOut,
+        force: false,
+      });
+      return;
+    }
+
+    const pinDestination = [selectedPin.lng, selectedPin.lat];
+    const browsingAfterCluster =
+      justFocusedClusterRef.current && isPointInViewport(map, pinDestination);
+
+    // After zooming into a cluster (or when already at city-level), clicking an individual
+    // pin on screen keeps the zoom steady and only pans gently if needed to keep it clear of the panel.
+    if (browsingAfterCluster || currentZoom >= CITY_OVERVIEW_ZOOM - 0.05) {
+      if (isPointComfortablyVisible(map, pinDestination, padding)) {
+        return;
+      }
+      requestCameraEase({
+        center: pinDestination,
+        zoom: currentZoom,
+        padding: padding ? normalizePadding(padding) : undefined,
+        duration: 380,
+        easing: easeInOut,
+        force: false,
+      });
+      return;
+    }
+
+    justFocusedClusterRef.current = false;
+    const targetZoom = Math.min(maxZoom, Math.max(currentZoom, CITY_OVERVIEW_ZOOM));
     requestCameraEase({
-      center: destination,
+      center: pinDestination,
       zoom: targetZoom,
       padding: padding ? normalizePadding(padding) : undefined,
-      duration: smoothDuration(map.getZoom(), targetZoom),
+      duration: smoothDuration(currentZoom, targetZoom),
       easing: easeInOut,
-      force: true,
+      force: false,
     });
-  }, [combinedPins, computePadding, mapLoaded, panelPlacement, requestCameraEase, selectedPinId, pinPanelBounds]);
+  }, [
+    combinedPins,
+    computePadding,
+    mapLoaded,
+    panelPlacement,
+    pinCloseRestoreToken,
+    pinPanelBounds,
+    requestCameraEase,
+    selectedPinId,
+  ]);
 
   // Drag-vs-click guard so starting a drag on top of a pin/cluster pans the map smoothly.
   const handleNodePointerDown = useCallback((event) => {
@@ -2338,7 +2668,7 @@ function MapView({
         pointerDownRef.current.dragged = false;
         return;
       }
-      if (node.isExiting) return;
+      if (node.isExiting || enableAddModeRef.current) return;
 
       setHoveredNodeKey(null);
       setFocusedNodeKey(null);
@@ -2374,43 +2704,30 @@ function MapView({
         const currentZoom = map.getZoom();
         const maxZoom = map.getMaxZoom() || MAX_MAP_ZOOM;
         const bounds = node.memberBounds;
-        const hasSpan =
-          bounds &&
-          (Math.abs(bounds[1][0] - bounds[0][0]) > 1e-4 ||
-            Math.abs(bounds[1][1] - bounds[0][1]) > 1e-4);
+        const fallbackCenter = node.focusCenter || node.anchorLngLat;
+        const isMobile = panelPlacement === "bottom";
+        let destination = fallbackCenter;
+        let targetZoom;
 
-        if (hasSpan && typeof map.cameraForBounds === "function") {
-          const fitPadding = {
-            top: basePadding.top + 48,
-            bottom: basePadding.bottom + 48,
-            left: basePadding.left + 48,
-            right: basePadding.right + 48,
-          };
-          const cam = map.cameraForBounds(bounds, {
-            padding: fitPadding,
-            maxZoom: Math.min(maxZoom, Math.max(currentZoom + 3.0, CITY_OVERVIEW_ZOOM)),
+        if (hasBoundsSpan(bounds)) {
+          const fit = fitBoundsMercator(map, bounds, basePadding, {
+            margin: isMobile ? CLUSTER_FIT_MARGIN_MOBILE_PX : CLUSTER_FIT_MARGIN_DESKTOP_PX,
+            maxZoom: Math.min(maxZoom, Math.max(currentZoom + 3.5, CITY_OVERVIEW_ZOOM)),
+            fallbackCenter,
           });
-          const targetZoom = Math.min(
-            maxZoom,
-            Math.max(cam?.zoom ?? currentZoom + 1.8, currentZoom + 1.6)
-          );
-          map.easeTo({
-            center: cam?.center || node.focusCenter || node.anchorLngLat,
-            zoom: targetZoom,
-            padding: basePadding,
-            duration: smoothDuration(currentZoom, targetZoom),
-            easing: easeInOut,
-          });
+          destination = fit.center || fallbackCenter;
+          targetZoom = Math.min(maxZoom, Math.max(fit.zoom, currentZoom + 1.8));
         } else {
-          const targetZoom = Math.min(maxZoom, Math.max(currentZoom + 2.2, CITY_OVERVIEW_ZOOM));
-          map.easeTo({
-            center: node.focusCenter || node.anchorLngLat,
-            zoom: targetZoom,
-            padding: basePadding,
-            duration: smoothDuration(currentZoom, targetZoom),
-            easing: easeInOut,
-          });
+          targetZoom = Math.min(maxZoom, Math.max(currentZoom + 2.2, CITY_OVERVIEW_ZOOM));
         }
+
+        map.easeTo({
+          center: destination,
+          zoom: targetZoom,
+          padding: basePadding,
+          duration: smoothDuration(currentZoom, targetZoom),
+          easing: easeInOut,
+        });
         return;
       }
 
@@ -2418,7 +2735,7 @@ function MapView({
         onPinSelectRef.current(node.pin);
       }
     },
-    [computePadding]
+    [computePadding, panelPlacement]
   );
 
   const registerPinEl = useCallback((key, el) => {
@@ -2521,7 +2838,7 @@ function MapView({
   };
 
   const overlayContent = (
-    <div ref={overlayElRef} className="pin-overlay">
+    <div ref={overlayElRef} className={`pin-overlay${enableAddMode ? " is-add-mode" : ""}`}>
       {exitingNodes.map((node) => renderNodeButton(node, true))}
       {mountedNodes.map((node) => renderNodeButton(node, false))}
       {mountedLabels.map((label) => {
@@ -2573,6 +2890,19 @@ function MapView({
               </span>
             )}
           </div>
+        </div>
+      )}
+      {crosshairMode && crosshairPos && (
+        <div
+          className={`map-crosshair ${isCrosshairMoving ? "is-moving" : ""}`}
+          style={{ left: `${crosshairPos.x}px`, top: `${crosshairPos.y}px` }}
+          aria-hidden="true"
+        >
+          <div className="map-crosshair-pin">
+            <span className="map-crosshair-emoji">{crosshairIcon || "📍"}</span>
+          </div>
+          <div className="map-crosshair-shadow" />
+          <div className="map-crosshair-dot" />
         </div>
       )}
     </div>

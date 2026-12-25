@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect, useRef } from 'react';
 import { Chip, ChipGroup } from './Chip';
 
 const MAX_VISIBLE_BUBBLES = 6;
@@ -7,20 +7,9 @@ const MAX_VISIBLE_BUBBLES = 6;
  * BubbleSelector Component
  *
  * A multi-select or single-select component using chips/bubbles.
- * Supports custom input, show more/less toggle, and prioritizing selected items.
- *
- * @param {Object} props
- * @param {string} props.label - Label text for the selector
- * @param {string} props.helper - Optional helper text
- * @param {Array<string>} props.options - Available options to select from
- * @param {boolean} props.multiple - Allow multiple selections
- * @param {string|Array<string>} props.value - Current selected value(s)
- * @param {Function} props.onChange - Callback when selection changes
- * @param {boolean} props.allowCustom - Show custom input field
- * @param {Function} props.onAddOption - Callback when custom option is added
- * @param {boolean} props.prioritizeSelected - Sort selected items first
- * @param {boolean} props.alwaysShowAll - Always show all options (no "show more")
- * @param {string} props.footnote - Optional footnote text
+ * Supports custom input, show more/less toggle, prioritizing selected items,
+ * and optional dynamic single-line collapsing (`singleLineWhenCollapsed`) that
+ * displays as many options as fit on one row and folds overflow into `more...`.
  */
 export function BubbleSelector({
   label,
@@ -35,9 +24,14 @@ export function BubbleSelector({
   alwaysShowAll = false,
   footnote,
   showHiddenCount = false,
+  singleLineWhenCollapsed = false,
+  optionCounts = null,
 }) {
   const [userShowAll, setUserShowAll] = useState(alwaysShowAll);
   const [customInput, setCustomInput] = useState("");
+  const [singleLineCount, setSingleLineCount] = useState(null);
+  const containerRef = useRef(null);
+  const measureRowRef = useRef(null);
 
   const showAll = alwaysShowAll || userShowAll;
 
@@ -63,15 +57,106 @@ export function BubbleSelector({
     });
   }, [options, prioritizeSelected, selectedValues]);
 
-  const displayOptions = useMemo(
-    () => (showAll ? orderedOptions : orderedOptions.slice(0, MAX_VISIBLE_BUBBLES)),
-    [orderedOptions, showAll]
-  );
+  useEffect(() => {
+    if (!singleLineWhenCollapsed || typeof window === "undefined") {
+      return undefined;
+    }
+
+    let rafId = null;
+
+    const measureFit = () => {
+      const container = containerRef.current;
+      const measureRow = measureRowRef.current;
+      if (!container || !measureRow) return;
+
+      const availableWidth = container.clientWidth - 1;
+      if (availableWidth <= 0) return;
+
+      const optionEls = measureRow.querySelectorAll("[data-measure-option]");
+      const moreEl = measureRow.querySelector("[data-measure-more]");
+      const moreWidth = moreEl ? moreEl.offsetWidth : 64;
+      const gap = parseFloat(window.getComputedStyle(measureRow).columnGap) || 8;
+      const totalOptions = optionEls.length;
+      if (totalOptions === 0) return;
+
+      let totalAllWidth = 0;
+      const widths = [];
+      for (let i = 0; i < totalOptions; i += 1) {
+        const w = optionEls[i].offsetWidth;
+        widths.push(w);
+        totalAllWidth += w + (i > 0 ? gap : 0);
+      }
+
+      if (totalAllWidth <= availableWidth) {
+        setSingleLineCount((prev) => (prev === totalOptions ? prev : totalOptions));
+        return;
+      }
+
+      let used = 0;
+      let fitCount = 0;
+      for (let i = 0; i < totalOptions; i += 1) {
+        const nextUsed = used + (i > 0 ? gap : 0) + widths[i];
+        if (nextUsed + gap + moreWidth <= availableWidth) {
+          used = nextUsed;
+          fitCount = i + 1;
+        } else {
+          break;
+        }
+      }
+
+      const nextCount = Math.max(1, fitCount);
+      setSingleLineCount((prev) => (prev === nextCount ? prev : nextCount));
+    };
+
+    const scheduleMeasure = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        measureFit();
+      });
+    };
+
+    scheduleMeasure();
+
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleMeasure) : null;
+    if (ro && containerRef.current) ro.observe(containerRef.current);
+    window.addEventListener("resize", scheduleMeasure);
+
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      window.removeEventListener("resize", scheduleMeasure);
+    };
+  }, [orderedOptions, singleLineWhenCollapsed, optionCounts]);
+
+  const getOptionCount = (option) =>
+    optionCounts instanceof Map && optionCounts.has(option) ? optionCounts.get(option) : null;
+
+  const displayOptions = useMemo(() => {
+    if (showAll) return orderedOptions;
+    if (singleLineWhenCollapsed) {
+      if (singleLineCount === null || singleLineCount >= orderedOptions.length) {
+        return orderedOptions;
+      }
+      const visible = orderedOptions.slice(0, singleLineCount);
+      const visibleSet = new Set(visible);
+      return orderedOptions.filter((opt) => visibleSet.has(opt) || selectedValues.has(opt));
+    }
+    return orderedOptions.slice(0, MAX_VISIBLE_BUBBLES);
+  }, [orderedOptions, selectedValues, showAll, singleLineCount, singleLineWhenCollapsed]);
 
   const collapsedHiddenCount = useMemo(() => {
     if (showAll) return 0;
-    return Math.max(orderedOptions.length - MAX_VISIBLE_BUBBLES, 0);
-  }, [orderedOptions, showAll]);
+    return Math.max(orderedOptions.length - displayOptions.length, 0);
+  }, [displayOptions.length, orderedOptions.length, showAll]);
+
+  const canToggleMore = useMemo(() => {
+    if (alwaysShowAll) return false;
+    if (singleLineWhenCollapsed) {
+      return singleLineCount !== null && singleLineCount < orderedOptions.length;
+    }
+    return orderedOptions.length > MAX_VISIBLE_BUBBLES;
+  }, [alwaysShowAll, orderedOptions.length, singleLineCount, singleLineWhenCollapsed]);
 
   const toggleOption = (option) => {
     if (multiple) {
@@ -101,27 +186,54 @@ export function BubbleSelector({
   };
 
   return (
-    <div className="label">
+    <div
+      className={`label${singleLineWhenCollapsed ? " bubble-selector-field" : ""}`}
+      ref={containerRef}
+    >
       <div className="label-heading">
         <span>{label}</span>
       </div>
       {helper && <p className="helper-text label-helper">{helper}</p>}
+
+      {singleLineWhenCollapsed && (
+        <div className="bubble-measure-row" ref={measureRowRef} aria-hidden="true">
+          {orderedOptions.map((option) => {
+            const count = getOptionCount(option);
+            return (
+              <span key={option} className="bubble" data-measure-option>
+                <span>{option}</span>
+                {count !== null && (
+                  <span className={`bubble-count${count === 0 ? " is-zero" : ""}`}>{count}</span>
+                )}
+              </span>
+            );
+          })}
+          <span className="bubble ghost" data-measure-more>
+            more...
+          </span>
+        </div>
+      )}
+
       <ChipGroup layout="grid">
         {displayOptions.map((option) => {
           const isSelected = multiple
             ? value.includes(option)
             : value === option;
+          const count = getOptionCount(option);
           return (
             <Chip
               key={option}
               selected={isSelected}
               onClick={() => toggleOption(option)}
             >
-              {option}
+              <span>{option}</span>
+              {count !== null && (
+                <span className={`bubble-count${count === 0 ? " is-zero" : ""}`}>{count}</span>
+              )}
             </Chip>
           );
         })}
-        {orderedOptions.length > MAX_VISIBLE_BUBBLES && !alwaysShowAll && (
+        {canToggleMore && (showAll || collapsedHiddenCount > 0) && (
           <Chip
             variant="ghost"
             onClick={() => setUserShowAll((v) => !v)}
@@ -130,7 +242,7 @@ export function BubbleSelector({
               ? "Show less"
               : showHiddenCount && collapsedHiddenCount > 0
                 ? `+ ${collapsedHiddenCount} more`
-                : "+ more"}
+                : "more..."}
           </Chip>
         )}
       </ChipGroup>

@@ -5,6 +5,8 @@ import ConfigErrorNotice from "./components/ConfigErrorNotice";
 import MapView from "./components/MapView";
 import PolicyModal from "./components/PolicyModal";
 import TitleCard from "./components/TitleCard";
+import ActiveFilterChips from "./components/ActiveFilterChips";
+import PinListView from "./components/PinListView";
 import ErrorStack from "./components/ErrorStack";
 import Panel from "./components/Panel";
 import PanelContent from "./components/PanelContent";
@@ -26,6 +28,7 @@ import {
   usePinForm,
   usePanelState,
   usePolicyModal,
+  useMapControls,
 } from "./hooks";
 
 import {
@@ -34,6 +37,7 @@ import {
   FilterProvider,
   FeedbackProvider,
 } from "./context";
+import { computeFacetCounts } from "./utils/filterUtils";
 
 const pinApprovalScore = (pin) => {
   const approvedAtMs = parseApprovedAtMs(pin?.approved_at ?? pin?.approvedAt ?? pin?.approvedAtMs);
@@ -79,15 +83,21 @@ function AppContent({
 }) {
   // UI state for selected pin and location
   const [selectedLocation, setSelectedLocation] = useState(null);
+  const [crosshairLocation, setCrosshairLocation] = useState(null);
   const [selectedPin, setSelectedPin] = useState(null);
+  const [pinCloseRestoreToken, setPinCloseRestoreToken] = useState(0);
   const [projectionMode, setProjectionMode] = useState("mercator");
-  // MapLibre instance is kept here so the globe toggle can call setProjection on the live map.
-  const mapInstanceRef = useRef(null);
-  const styleLoadHandlerRef = useRef(null);
-  const zoomHandlerRef = useRef(null);
-  const projectionModeRef = useRef("mercator");
-  const [canZoomIn, setCanZoomIn] = useState(true);
-  const [canZoomOut, setCanZoomOut] = useState(true);
+  const [gpsEnabled, setGpsEnabled] = useState(() => {
+    try {
+      return typeof window !== "undefined" && window.localStorage?.getItem("community-map:gps-enabled") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [viewMode, setViewMode] = useState("map");
+  const [listSort, setListSort] = useState("newest");
+  const [searchedPlaceOrigin, setSearchedPlaceOrigin] = useState(null);
+  const [mapCenterOrigin, setMapCenterOrigin] = useState(null);
 
   // Initialize hooks
   useViewport();
@@ -105,11 +115,20 @@ function AppContent({
   const {
     filters,
     filtersActive,
+    activeFilterCount,
+    ageRangeStyle,
+    handleFilterChange,
+    handleAgeRangeChange,
+    addInterestFilter,
+    removeFilterChip,
+    clearFilters,
   } = filtersHook;
 
   // Pins hook needs filters and isInterestApproved
-  const pinsHook = usePins(filters, isInterestApproved, hasTurnstileSession);
+  const pinsHook = usePins(filters, isInterestApproved, hasTurnstileSession, getApprovedInterestLabel);
   const {
+    pins,
+    traitFilteredPins,
     filteredPins,
     pendingPins,
     loadingPins,
@@ -206,6 +225,79 @@ function AppContent({
   const [activePanelBounds, setActivePanelBounds] = useState(null);
   const [mapErrorMessage, setMapErrorMessage] = useState(null);
 
+  const isMobileCrosshairAdd =
+    panelPlacement === "bottom" && activePanel === "add" && !hasSubmitted && !showFullAddForm;
+
+  const getMapPadding = useCallback(() => {
+    const vh =
+      typeof window !== "undefined" ? window.visualViewport?.height || window.innerHeight || 800 : 800;
+    if (panelPlacement === "bottom") {
+      const targetBounds = pinPanelBounds || activePanelBounds;
+      const bottomPad =
+        targetBounds && typeof targetBounds.top === "number" ? Math.max(0, vh - targetBounds.top) : 0;
+      return {
+        top: Math.max(16, titleCardBounds?.bottom || 0),
+        bottom: bottomPad,
+        left: 16,
+        right: 16,
+      };
+    }
+    const leftPanel = pinPanelBounds || activePanelBounds;
+    return {
+      top: 18,
+      bottom: 18,
+      left: leftPanel?.right ? leftPanel.right + 18 : 18,
+      right: 18,
+    };
+  }, [activePanelBounds, panelPlacement, pinPanelBounds, titleCardBounds?.bottom]);
+
+  const {
+    handleMapReady,
+    handleZoomIn,
+    handleZoomOut,
+    canZoomIn,
+    canZoomOut,
+    handleLocateMe,
+    centerOnCoords,
+    locating,
+    locateError,
+    handleSelectPlace,
+    applyProjection,
+    getMapCenter,
+    gpsCoords,
+    gpsPermission,
+  } = useMapControls({
+    projectionMode,
+    isAddMode: activePanel === "add" && !hasSubmitted,
+    getPadding: getMapPadding,
+  });
+
+  // Debounced reverse-geocoding for the center crosshair pin picker on mobile
+  useEffect(() => {
+    if (!isMobileCrosshairAdd || !crosshairLocation) return undefined;
+    const timerId = setTimeout(() => {
+      autofillLocation(crosshairLocation.lat, crosshairLocation.lng);
+    }, 450);
+    return () => clearTimeout(timerId);
+  }, [autofillLocation, crosshairLocation, isMobileCrosshairAdd]);
+
+  const handleConfirmCrosshair = useCallback(() => {
+    if (!crosshairLocation || hasSubmitted) return;
+    setSelectedPin(null);
+    setSelectedLocation({ lat: crosshairLocation.lat, lng: crosshairLocation.lng });
+    setSubmitMsg(null);
+    setSubmitError(null);
+    autofillLocation(crosshairLocation.lat, crosshairLocation.lng);
+    setShowFullAddForm(true);
+  }, [
+    autofillLocation,
+    crosshairLocation,
+    hasSubmitted,
+    setShowFullAddForm,
+    setSubmitError,
+    setSubmitMsg,
+  ]);
+
   // Map interaction handlers
   const handleMapClick = useCallback(
     (lngLat) => {
@@ -227,121 +319,101 @@ function AppContent({
     closePanel();
   }, [closePanel]);
 
-  const applyProjection = useCallback((mode) => {
-    const map = mapInstanceRef.current;
-    const projection =
-      mode === "globe"
-        ? { type: "globe", name: "globe" }
-        : { type: "mercator", name: "mercator" };
-    // Apply projection on the existing map instance; wait for style.load when needed.
-
-    const currentProjection = map?.getProjection?.();
-    const currentType =
-      typeof currentProjection === "string"
-        ? currentProjection
-        : currentProjection?.type || currentProjection?.name;
-
-    console.debug("[ProjectionToggle] applyProjection", {
-      requested: projection.type,
-      mapReady: !!map,
-      hasSetProjection: typeof map?.setProjection,
-      isStyleLoaded: map?.isStyleLoaded?.(),
-      currentType,
-    });
-
-    if (!map || typeof map.setProjection !== "function") return;
-    if (currentType === projection.type) return;
-
-    const performSet = () => {
-      try {
-        map.setProjection(projection);
-      } catch (error) {
-        console.error("[ProjectionToggle] setProjection failed", error);
-      }
-    };
-
-    if (!map.isStyleLoaded || map.isStyleLoaded()) {
-      performSet();
-    } else {
-      map.once("style.load", () => {
-        performSet();
-      });
-    }
-  }, []);
-
-  useEffect(() => {
-    projectionModeRef.current = projectionMode;
-  }, [projectionMode]);
-
-  const updateZoomState = useCallback((map) => {
-    if (!map || typeof map.getZoom !== "function") return;
-    const zoom = map.getZoom();
-    const minZoom = typeof map.getMinZoom === "function" ? map.getMinZoom() : 0;
-    const maxZoom = typeof map.getMaxZoom === "function" ? map.getMaxZoom() : 22;
-    setCanZoomIn(zoom < maxZoom - 0.01);
-    setCanZoomOut(zoom > minZoom + 0.01);
-  }, []);
-
-  const handleMapReady = useCallback(
-    (map) => {
-      const previous = mapInstanceRef.current;
-      if (previous && styleLoadHandlerRef.current) {
-        previous.off("style.load", styleLoadHandlerRef.current);
-      }
-      if (previous && zoomHandlerRef.current) {
-        previous.off("zoom", zoomHandlerRef.current);
-        previous.off("zoomend", zoomHandlerRef.current);
-      }
-
-      mapInstanceRef.current = map;
-      if (!map) {
-        styleLoadHandlerRef.current = null;
-        zoomHandlerRef.current = null;
-        return;
-      }
-
-      const onStyleLoad = () => applyProjection(projectionModeRef.current);
-      styleLoadHandlerRef.current = onStyleLoad;
-      map.on("style.load", onStyleLoad);
-      applyProjection(projectionModeRef.current);
-
-      const onZoomChange = () => updateZoomState(map);
-      zoomHandlerRef.current = onZoomChange;
-      map.on("zoom", onZoomChange);
-      map.on("zoomend", onZoomChange);
-      updateZoomState(map);
-    },
-    [applyProjection, updateZoomState]
-  );
-
-  const handleZoomIn = useCallback(() => {
-    const map = mapInstanceRef.current;
-    if (!map || typeof map.zoomIn !== "function") return;
-    map.zoomIn({ duration: 250 });
-  }, []);
-
-  const handleZoomOut = useCallback(() => {
-    const map = mapInstanceRef.current;
-    if (!map || typeof map.zoomOut !== "function") return;
-    map.zoomOut({ duration: 250 });
+  const handleClosePinCard = useCallback(() => {
+    setSelectedPin(null);
+    setPinCloseRestoreToken((prev) => prev + 1);
   }, []);
 
   const toggleProjectionMode = useCallback(() => {
     setProjectionMode((prev) => {
       const next = prev === "globe" ? "mercator" : "globe";
-      console.debug("[ProjectionToggle] click", {
-        nextMode: next,
-        mapReady: !!mapInstanceRef.current,
-        hasSetProjection: typeof mapInstanceRef.current?.setProjection,
-      });
       applyProjection(next);
       return next;
     });
   }, [applyProjection]);
 
+  // Persist device location (GPS) preference
   useEffect(() => {
-    applyProjection(projectionMode);
-  }, [applyProjection, projectionMode]);
+    try {
+      window.localStorage?.setItem("community-map:gps-enabled", gpsEnabled ? "true" : "false");
+    } catch {
+      // Ignore storage errors
+    }
+  }, [gpsEnabled]);
+
+  const placePinAtCoords = useCallback(
+    (coords) => {
+      if (!coords || hasSubmitted) return;
+      setSelectedPin(null);
+      setSelectedLocation({ lat: coords.lat, lng: coords.lng });
+      setSubmitMsg(null);
+      setSubmitError(null);
+      autofillLocation(coords.lat, coords.lng);
+    },
+    [autofillLocation, hasSubmitted, setSubmitError, setSubmitMsg]
+  );
+
+  const handleToggleGps = useCallback(() => {
+    setGpsEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        if (gpsCoords) {
+          centerOnCoords(gpsCoords.lat, gpsCoords.lng);
+          if (activePanel === "add" && !hasSubmitted) {
+            placePinAtCoords(gpsCoords);
+          }
+        } else {
+          handleLocateMe(
+            (coords) => {
+              if (activePanel === "add" && !hasSubmitted) {
+                placePinAtCoords(coords);
+              }
+            },
+            (error) => {
+              if (!error || error.code === 1) {
+                setGpsEnabled(false);
+              }
+            }
+          );
+        }
+      }
+      return next;
+    });
+  }, [activePanel, centerOnCoords, gpsCoords, handleLocateMe, hasSubmitted, placePinAtCoords]);
+
+  // Auto-place add-pin location when GPS setting is enabled and Add panel opens
+  useEffect(() => {
+    if (activePanel !== "add" || hasSubmitted || !gpsEnabled || selectedLocation) {
+      return undefined;
+    }
+    if (gpsCoords) {
+      centerOnCoords(gpsCoords.lat, gpsCoords.lng);
+      const frameId = requestAnimationFrame(() => {
+        placePinAtCoords(gpsCoords);
+      });
+      return () => cancelAnimationFrame(frameId);
+    }
+    handleLocateMe(
+      (coords) => {
+        placePinAtCoords(coords);
+      },
+      (error) => {
+        if (!error || error.code === 1) {
+          setGpsEnabled(false);
+        }
+      }
+    );
+    return undefined;
+  }, [
+    activePanel,
+    centerOnCoords,
+    gpsCoords,
+    gpsEnabled,
+    handleLocateMe,
+    hasSubmitted,
+    placePinAtCoords,
+    selectedLocation,
+  ]);
 
   // Policy modal hook
   const { policyModal, openPolicy, closePolicy } = usePolicyModal();
@@ -502,6 +574,10 @@ function AppContent({
     setShowFullAddForm,
     openAddPanel,
     closePanel,
+    crosshairLocation,
+    onConfirmCrosshair: handleConfirmCrosshair,
+    gpsEnabled,
+    locating,
   }), [
     bubbleOptions,
     isInterestApproved,
@@ -513,6 +589,10 @@ function AppContent({
     setShowFullAddForm,
     openAddPanel,
     closePanel,
+    crosshairLocation,
+    handleConfirmCrosshair,
+    gpsEnabled,
+    locating,
   ]);
 
   const pinFormContextValue = useMemo(() => ({
@@ -520,15 +600,185 @@ function AppContent({
     selectedLocation,
   }), [pinFormHook, selectedLocation]);
 
+  const handleFindPlaceSelect = useCallback(
+    (place) => {
+      const willCloseBottomSheet = viewMode !== "list" && panelPlacement === "bottom";
+      const targetPadding = willCloseBottomSheet
+        ? {
+            top: Math.max(16, titleCardBounds?.bottom || 0),
+            bottom: 24,
+            left: 16,
+            right: 16,
+          }
+        : undefined;
+
+      handleSelectPlace(place, targetPadding ? { padding: targetPadding } : undefined);
+      setSearchedPlaceOrigin({
+        lat: place.lat,
+        lng: place.lng,
+        label: place.label,
+        sublabel: place.sublabel || null,
+      });
+      if (viewMode === "list") {
+        setListSort("searched_place");
+      } else if (willCloseBottomSheet) {
+        closePanel();
+      }
+    },
+    [closePanel, handleSelectPlace, panelPlacement, titleCardBounds?.bottom, viewMode]
+  );
+
+  const handleApplySearchQuery = useCallback(
+    (query) => {
+      handleFilterChange("searchQuery", query);
+    },
+    [handleFilterChange]
+  );
+
+  const handleOpenListMode = useCallback(() => {
+    setViewMode("list");
+    if (panelPlacement === "bottom") {
+      closePanel();
+    }
+    setMapCenterOrigin(getMapCenter());
+  }, [closePanel, getMapCenter, panelPlacement]);
+
+  const handleViewMatchingInList = useCallback(
+    (query) => {
+      handleFilterChange("searchQuery", query);
+      setMapCenterOrigin(getMapCenter());
+      setViewMode("list");
+      closePanel();
+    },
+    [closePanel, getMapCenter, handleFilterChange]
+  );
+
+  const handleChangeListSort = useCallback(
+    (nextSort) => {
+      if (nextSort === "newest") {
+        setListSort("newest");
+        return;
+      }
+      if (nextSort === "searched_place") {
+        if (searchedPlaceOrigin) {
+          setListSort("searched_place");
+        }
+        return;
+      }
+      if (nextSort === "map_center") {
+        setMapCenterOrigin(getMapCenter());
+        setListSort("map_center");
+        return;
+      }
+      if (nextSort === "gps") {
+        if (gpsCoords) {
+          setListSort("gps");
+        } else if (gpsPermission !== "denied" && gpsPermission !== "unsupported") {
+          handleLocateMe(() => {
+            setListSort("gps");
+          });
+        }
+      }
+    },
+    [getMapCenter, gpsCoords, gpsPermission, handleLocateMe, searchedPlaceOrigin]
+  );
+
+  const handleShowPinOnMap = useCallback(
+    (pin) => {
+      setViewMode("map");
+      setSelectedPin(pin);
+      closePanel();
+    },
+    [closePanel]
+  );
+
+  const filterFacetCounts = useMemo(
+    () =>
+      computeFacetCounts(
+        pins,
+        filters,
+        {
+          genders: bubbleOptions.gender_identity,
+          seeking: bubbleOptions.seeking,
+          interest_tags: orderedInterestOptions,
+          contact_methods: orderedContactOptions,
+        },
+        isInterestApproved,
+        getApprovedInterestLabel
+      ),
+    [
+      bubbleOptions.gender_identity,
+      bubbleOptions.seeking,
+      filters,
+      getApprovedInterestLabel,
+      isInterestApproved,
+      orderedContactOptions,
+      orderedInterestOptions,
+      pins,
+    ]
+  );
+
+  const relevantInterestOptions = useMemo(() => {
+    const indexMap = new Map(orderedInterestOptions.map((item, idx) => [item, idx]));
+    return [...orderedInterestOptions].sort((a, b) => {
+      const countDiff =
+        (filterFacetCounts.interest_tags.get(b) || 0) -
+        (filterFacetCounts.interest_tags.get(a) || 0);
+      if (countDiff !== 0) return countDiff;
+      return (indexMap.get(a) ?? 0) - (indexMap.get(b) ?? 0);
+    });
+  }, [filterFacetCounts.interest_tags, orderedInterestOptions]);
+
+  const relevantContactOptions = useMemo(() => {
+    const indexMap = new Map(orderedContactOptions.map((item, idx) => [item, idx]));
+    return [...orderedContactOptions].sort((a, b) => {
+      const countDiff =
+        (filterFacetCounts.contact_methods.get(b) || 0) -
+        (filterFacetCounts.contact_methods.get(a) || 0);
+      if (countDiff !== 0) return countDiff;
+      return (indexMap.get(a) ?? 0) - (indexMap.get(b) ?? 0);
+    });
+  }, [filterFacetCounts.contact_methods, orderedContactOptions]);
+
   const filterContextValue = useMemo(() => ({
     ...filtersHook,
-    orderedInterestOptions,
-  }), [filtersHook, orderedInterestOptions]);
+    orderedInterestOptions: relevantInterestOptions,
+    orderedContactOptions: relevantContactOptions,
+    filterFacetCounts,
+    searchablePins: traitFilteredPins,
+    filteredPinsCount: filteredPins.length,
+    totalPinsCount: approvedPinsCount,
+    isInterestApproved,
+    getApprovedInterestLabel,
+    onSelectPin: handlePinSelect,
+    onSelectPlace: handleFindPlaceSelect,
+    onApplySearchQuery: handleApplySearchQuery,
+    onOpenListMode: handleOpenListMode,
+    onViewMatchingInList: handleViewMatchingInList,
+  }), [
+    filtersHook,
+    relevantInterestOptions,
+    relevantContactOptions,
+    filterFacetCounts,
+    traitFilteredPins,
+    filteredPins.length,
+    approvedPinsCount,
+    isInterestApproved,
+    getApprovedInterestLabel,
+    handlePinSelect,
+    handleFindPlaceSelect,
+    handleApplySearchQuery,
+    handleOpenListMode,
+    handleViewMatchingInList,
+  ]);
 
   const appErrors = useMemo(() => {
     const errors = [];
     if (mapErrorMessage) {
       errors.push({ id: "map", source: "Map", message: mapErrorMessage });
+    }
+    if (locateError) {
+      errors.push({ id: "locate", source: "Location", message: locateError });
     }
     if (pinsError) {
       errors.push({ id: "pins", source: "Pins", message: pinsError });
@@ -541,11 +791,25 @@ function AppContent({
       });
     }
     return errors;
-  }, [mapErrorMessage, pendingPinsError, pinsError]);
+  }, [locateError, mapErrorMessage, pendingPinsError, pinsError]);
 
   const handleMapError = useCallback((message) => {
     setMapErrorMessage(message || null);
   }, []);
+
+  const currentViewportHeight =
+    typeof window !== "undefined" ? window.visualViewport?.height || window.innerHeight || 800 : 800;
+  const mobileBottomBounds = panelPlacement === "bottom" ? pinPanelBounds || activePanelBounds : null;
+  const hideZoomControls =
+    panelPlacement === "bottom" &&
+    ((activePanel === "add" && showFullAddForm) ||
+      Boolean(mobileBottomBounds && mobileBottomBounds.height > currentViewportHeight * 0.68));
+  const zoomControlsStyle =
+    panelPlacement === "bottom" && mobileBottomBounds && !hideZoomControls
+      ? {
+          bottom: `calc(${Math.max(0, Math.round(currentViewportHeight - mobileBottomBounds.top))}px + 12px)`,
+        }
+      : undefined;
 
   return (
     <AppProvider value={appContextValue}>
@@ -557,10 +821,19 @@ function AppContent({
               pendingPins={filtersActive ? [] : pendingPins}
               onMapClick={handleMapClick}
               onPinSelect={handlePinSelect}
-              pendingLocation={!hasSubmitted && activePanel === "add" ? selectedLocation : null}
+              pendingLocation={
+                !isMobileCrosshairAdd && !hasSubmitted && activePanel === "add"
+                  ? selectedLocation
+                  : null
+              }
               pendingIcon={!hasSubmitted && activePanel === "add" ? form.icon : null}
               selectedPinId={visibleSelectedPin?.id}
+              pinCloseRestoreToken={pinCloseRestoreToken}
               enableAddMode={activePanel === "add" && !hasSubmitted}
+              crosshairMode={isMobileCrosshairAdd}
+              crosshairIcon={form.icon || "📍"}
+              onCrosshairLocationChange={setCrosshairLocation}
+              crosshairRadiusLocation={isMobileCrosshairAdd ? crosshairLocation : null}
               panelPlacement={panelPlacement}
               titleCardBounds={titleCardBounds}
               pinPanelBounds={pinPanelBounds}
@@ -575,6 +848,10 @@ function AppContent({
               onZoomOut={handleZoomOut}
               canZoomIn={canZoomIn}
               canZoomOut={canZoomOut}
+              onLocateMe={handleLocateMe}
+              locating={locating}
+              style={zoomControlsStyle}
+              hidden={hideZoomControls}
             />
 
             <div className="overlay-rail">
@@ -584,7 +861,20 @@ function AppContent({
                 onTogglePanel={togglePanel}
                 projectionMode={projectionMode}
                 onToggleProjection={toggleProjectionMode}
+                gpsEnabled={gpsEnabled}
+                onToggleGps={handleToggleGps}
               />
+
+              {panelPlacement === "bottom" && viewMode === "map" && filtersActive && activePanel !== "filter" && (
+                <ActiveFilterChips
+                  floating
+                  filters={filters}
+                  onRemoveChip={removeFilterChip}
+                  onClearAll={clearFilters}
+                  matchCount={filteredPins.length}
+                  totalCount={approvedPinsCount}
+                />
+              )}
 
               <ErrorStack errors={appErrors} />
 
@@ -595,6 +885,7 @@ function AppContent({
                   placement={panelPlacement}
                   showFullAddForm={showFullAddForm}
                   titleCardHeight={titleCardHeight}
+                  hideHeader={activePanel === "filter"}
                   onClose={closePanel}
                 >
                   <PanelContent
@@ -618,7 +909,7 @@ function AppContent({
                 <PinCard
                   pin={visibleSelectedPin}
                   placement="side"
-                  onClose={() => setSelectedPin(null)}
+                  onClose={handleClosePinCard}
                   onPrevPin={handlePrevPin}
                   onNextPin={handleNextPin}
                   navDisabled={!canNavigatePins}
@@ -631,6 +922,17 @@ function AppContent({
                   />
                 </PinCard>
               )}
+
+              {panelPlacement === "side" && viewMode === "map" && filtersActive && !activePanel && (
+                <ActiveFilterChips
+                  floating
+                  filters={filters}
+                  onRemoveChip={removeFilterChip}
+                  onClearAll={clearFilters}
+                  matchCount={filteredPins.length}
+                  totalCount={approvedPinsCount}
+                />
+              )}
             </div>
 
             {activePanel && panelPlacement === "bottom" && (
@@ -640,6 +942,10 @@ function AppContent({
                 placement={panelPlacement}
                 showFullAddForm={showFullAddForm}
                 titleCardHeight={titleCardHeight}
+                titleCardBottom={titleCardBounds.bottom}
+                draggable={activePanel !== "add" || showFullAddForm}
+                defaultSnap={activePanel === "add" && showFullAddForm ? "full" : "half"}
+                hideHeader={activePanel === "filter"}
                 onClose={closePanel}
               >
                 <PanelContent
@@ -664,7 +970,8 @@ function AppContent({
                   pin={visibleSelectedPin}
                   placement="bottom"
                   panelRef={pinPanelRef}
-                  onClose={() => setSelectedPin(null)}
+                  titleCardBottom={titleCardBounds.bottom}
+                  onClose={handleClosePinCard}
                   onPrevPin={handlePrevPin}
                   onNextPin={handleNextPin}
                   navDisabled={!canNavigatePins}
@@ -678,12 +985,50 @@ function AppContent({
                 </PinCard>
               )}
 
+            {viewMode === "list" && (
+              <PinListView
+                pins={approvedPinsOrdered}
+                traitFilteredPins={traitFilteredPins}
+                totalPinsCount={approvedPinsCount}
+                loadingPins={loadingPins}
+                sortBy={listSort}
+                onChangeSort={handleChangeListSort}
+                searchedPlaceOrigin={searchedPlaceOrigin}
+                mapCenterOrigin={mapCenterOrigin}
+                gpsCoords={gpsCoords}
+                gpsPermission={gpsPermission}
+                gpsEnabled={Boolean(gpsCoords) || gpsPermission === "granted"}
+                locating={locating}
+                locateError={locateError}
+                onViewOnMap={() => setViewMode("map")}
+                onShowPinOnMap={handleShowPinOnMap}
+                isInterestApproved={isInterestApproved}
+                getApprovedInterestLabel={getApprovedInterestLabel}
+                filters={filters}
+                filtersActive={filtersActive}
+                activeFilterCount={activeFilterCount}
+                orderedInterestOptions={relevantInterestOptions}
+                orderedContactOptions={relevantContactOptions}
+                filterFacetCounts={filterFacetCounts}
+                ageRangeStyle={ageRangeStyle}
+                handleFilterChange={handleFilterChange}
+                handleAgeRangeChange={handleAgeRangeChange}
+                clearFilters={clearFilters}
+                addInterestFilter={addInterestFilter}
+                removeFilterChip={removeFilterChip}
+                bubbleOptions={bubbleOptions}
+                onSelectPlace={handleFindPlaceSelect}
+                onApplySearchQuery={handleApplySearchQuery}
+              />
+            )}
+
             {policyModal && (
               <PolicyModal title={policyTitle} content={policyContent} onClose={closePolicy} />
             )}
 
             <SubmitConfirmationModal
               pin={confirmationPin}
+              adminEmail={pendingSubmission?.adminEmail}
               open={confirmationOpen}
               submitted={confirmationSubmitted}
               submitting={submitting}

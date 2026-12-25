@@ -1,12 +1,17 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { supabase } from '../supabaseClient';
-import { filterPins } from '../utils/filterUtils';
+import { filterPins, filterPinsByTraits } from '../utils/filterUtils';
 import { normalizeLabel } from '../utils/genderUtils';
 
 /**
  * Hook to manage pin data fetching and filtering
  */
-export function usePins(filters, isInterestApproved, enabled = true) {
+export function usePins(
+  filters,
+  isInterestApproved,
+  enabled = true,
+  getApprovedInterestLabel = null
+) {
   const [pins, setPins] = useState([]);
   const [pinsError, setPinsError] = useState(null);
   const [loadingPins, setLoadingPins] = useState(true);
@@ -131,9 +136,13 @@ export function usePins(filters, isInterestApproved, enabled = true) {
     };
   }, [enabled, refreshPendingPins]);
 
-  const filteredPins = useMemo(() => {
-    return filterPins(pins, filters, isInterestApproved);
+  const traitFilteredPins = useMemo(() => {
+    return filterPinsByTraits(pins, filters, isInterestApproved);
   }, [filters, isInterestApproved, pins]);
+
+  const filteredPins = useMemo(() => {
+    return filterPins(pins, filters, isInterestApproved, getApprovedInterestLabel);
+  }, [filters, getApprovedInterestLabel, isInterestApproved, pins]);
 
   const approvedPinsCount = pins.length;
 
@@ -173,6 +182,7 @@ export function usePins(filters, isInterestApproved, enabled = true) {
 
   return {
     pins,
+    traitFilteredPins,
     filteredPins,
     pendingPins,
     loadingPins,

@@ -4,9 +4,11 @@ import MapView from "../components/MapView";
 import Panel from "../components/Panel";
 import EditPinPanel from "../components/EditPinPanel";
 import TitleCard from "../components/TitleCard";
+import LocationSearchBar from "../components/LocationSearchBar";
+import ZoomControls from "../components/ZoomControls";
 import ConfigErrorNotice from "../components/ConfigErrorNotice";
 import { supabaseConfigError } from "../supabaseClient";
-import { useBubbleOptions, useViewport } from "../hooks";
+import { useBubbleOptions, useMapControls, useViewport } from "../hooks";
 import usePinEditForm from "../hooks/usePinEditForm";
 
 export default function EditPinPage({ hasTurnstileSession = false }) {
@@ -41,14 +43,32 @@ export default function EditPinPage({ hasTurnstileSession = false }) {
   const [activePanel] = useState("edit");
   const [projectionMode, setProjectionMode] = useState("mercator");
   const [mapErrorMessage, setMapErrorMessage] = useState(null);
+  const [pickingLocation, setPickingLocation] = useState(false);
+  const [crosshairLocation, setCrosshairLocation] = useState(null);
   const titleCardRef = useRef(null);
   const pinPanelRef = useRef(null);
   const [titleCardBounds, setTitleCardBounds] = useState({ top: 0, bottom: 0, height: 0 });
   const [pinPanelBounds, setPinPanelBounds] = useState(null);
 
+  const {
+    handleMapReady,
+    handleZoomIn,
+    handleZoomOut,
+    canZoomIn,
+    canZoomOut,
+    handleLocateMe,
+    locating,
+    locateError,
+    handleSelectPlace,
+    applyProjection,
+  } = useMapControls({
+    projectionMode,
+    isAddMode: true,
+  });
+
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
-    const mediaQuery = window.matchMedia("(min-width: 960px), (orientation: landscape)");
+    const mediaQuery = window.matchMedia("(min-width: 960px), (orientation: landscape) and (min-width: 560px)");
     const updatePlacement = (matches) => {
       setPanelPlacement(matches ? "side" : "bottom");
     };
@@ -59,6 +79,7 @@ export default function EditPinPage({ hasTurnstileSession = false }) {
   }, []);
 
   const pendingIcon = editForm.form.icon || "🧭";
+  const isMobileCrosshairEdit = panelPlacement === "bottom" && pickingLocation;
 
   const confirmExit = () => {
     const shouldPrompt =
@@ -97,7 +118,7 @@ export default function EditPinPage({ hasTurnstileSession = false }) {
         return;
       }
       const rect = node.getBoundingClientRect();
-      setPinPanelBounds({ top: rect.top, bottom: rect.bottom, height: rect.height });
+      setPinPanelBounds({ top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right, height: rect.height });
     };
     updatePanelBounds();
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(updatePanelBounds) : null;
@@ -107,24 +128,51 @@ export default function EditPinPage({ hasTurnstileSession = false }) {
       window.removeEventListener("resize", updatePanelBounds);
       ro?.disconnect();
     };
-  }, []);
+  }, [panelPlacement, pickingLocation]);
 
   if (supabaseConfigError) {
     return <ConfigErrorNotice message={supabaseConfigError.message} />;
   }
+
+  const toggleProjection = () => {
+    setProjectionMode((prev) => {
+      const next = prev === "mercator" ? "globe" : "mercator";
+      applyProjection(next);
+      return next;
+    });
+  };
+
+  const currentViewportHeight =
+    typeof window !== "undefined" ? window.visualViewport?.height || window.innerHeight || 800 : 800;
+  const hideZoomControls =
+    panelPlacement === "bottom" &&
+    Boolean(pinPanelBounds && pinPanelBounds.height > currentViewportHeight * 0.68);
+  const zoomControlsStyle =
+    panelPlacement === "bottom" && pinPanelBounds && !hideZoomControls
+      ? {
+          bottom: `calc(${Math.max(0, Math.round(currentViewportHeight - pinPanelBounds.top))}px + 12px)`,
+        }
+      : undefined;
 
   return (
     <div className="app-shell">
       <MapView
         pins={editForm.initialPin && !editForm.locationDirty ? [editForm.initialPin] : []}
         pendingPins={[]}
-        pendingLocation={editForm.locationDirty ? editForm.selectedLocation : null}
+        pendingLocation={
+          !isMobileCrosshairEdit && editForm.locationDirty ? editForm.selectedLocation : null
+        }
         pendingIcon={pendingIcon}
         enableAddMode
+        crosshairMode={isMobileCrosshairEdit}
+        crosshairIcon={pendingIcon}
+        onCrosshairLocationChange={setCrosshairLocation}
+        crosshairRadiusLocation={isMobileCrosshairEdit ? crosshairLocation : null}
         panelPlacement={panelPlacement}
         projection={projectionMode}
         titleCardBounds={titleCardBounds}
         pinPanelBounds={pinPanelBounds}
+        onMapReady={handleMapReady}
         onMapClick={(lngLat) => {
           if (!lngLat) return;
           editForm.setLocationFromMap(lngLat.lat, lngLat.lng);
@@ -132,14 +180,23 @@ export default function EditPinPage({ hasTurnstileSession = false }) {
         onMapError={(msg) => setMapErrorMessage(msg || null)}
       />
 
+      <ZoomControls
+        onZoomIn={handleZoomIn}
+        onZoomOut={handleZoomOut}
+        canZoomIn={canZoomIn}
+        canZoomOut={canZoomOut}
+        onLocateMe={handleLocateMe}
+        locating={locating}
+        style={zoomControlsStyle}
+        hidden={hideZoomControls}
+      />
+
       <div className="overlay-rail">
         <TitleCard
           activePanel={null}
           onTogglePanel={confirmExit}
           projectionMode={projectionMode}
-          onToggleProjection={() =>
-            setProjectionMode((prev) => (prev === "mercator" ? "globe" : "mercator"))
-          }
+          onToggleProjection={toggleProjection}
           ref={titleCardRef}
         />
         {panelPlacement === "side" && (
@@ -154,29 +211,93 @@ export default function EditPinPage({ hasTurnstileSession = false }) {
             <EditPinPanel
               bubbleOptions={bubbleOptions}
               onAddInterest={(option) => handleCustomOption("interest_tags", option)}
+              panelPlacement={panelPlacement}
+              onSelectPlace={handleSelectPlace}
               {...editForm}
             />
           </Panel>
         )}
-        {mapErrorMessage && (
+        {(mapErrorMessage || locateError) && (
           <div className="status error" style={{ margin: "0.75rem" }}>
-            {mapErrorMessage}
+            {mapErrorMessage || locateError}
           </div>
         )}
       </div>
 
-      {panelPlacement === "bottom" && (
+      {panelPlacement === "bottom" && pickingLocation && (
+        <Panel
+          activePanel={activePanel}
+          placement={panelPlacement}
+          showFullAddForm={false}
+          titleCardHeight={titleCardBounds.height}
+          onClose={() => setPickingLocation(false)}
+          ref={pinPanelRef}
+        >
+          <div className="panel-body">
+            <div className="panel-section">
+              <LocationSearchBar
+                inlineResults
+                onSelectPlace={handleSelectPlace}
+                placeholder="Search city or place..."
+              />
+              <p className="panel-copy">
+                Move the map to reposition your pin. We randomize new spots within ~1,500 ft for
+                privacy.
+              </p>
+              <div className="location-chip-row">
+                <span className="location-chip">
+                  {crosshairLocation
+                    ? `${crosshairLocation.lat.toFixed(4)}, ${crosshairLocation.lng.toFixed(4)}`
+                    : "Centering…"}
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: "0.5rem" }}>
+                <button
+                  type="button"
+                  className="ghost"
+                  style={{ flex: 1 }}
+                  onClick={() => setPickingLocation(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  style={{ flex: 1 }}
+                  disabled={!crosshairLocation}
+                  onClick={() => {
+                    if (crosshairLocation) {
+                      editForm.setLocationFromMap(crosshairLocation.lat, crosshairLocation.lng);
+                    }
+                    setPickingLocation(false);
+                  }}
+                >
+                  Use this spot
+                </button>
+              </div>
+            </div>
+          </div>
+        </Panel>
+      )}
+
+      {panelPlacement === "bottom" && !pickingLocation && (
         <Panel
           activePanel={activePanel}
           placement={panelPlacement}
           showFullAddForm
           titleCardHeight={titleCardBounds.height}
+          titleCardBottom={titleCardBounds.bottom}
+          draggable
+          defaultSnap="half"
+          allowSwipeDismiss={false}
           onClose={confirmExit}
           ref={pinPanelRef}
         >
           <EditPinPanel
             bubbleOptions={bubbleOptions}
             onAddInterest={(option) => handleCustomOption("interest_tags", option)}
+            panelPlacement={panelPlacement}
+            onStartPickLocation={() => setPickingLocation(true)}
             {...editForm}
           />
         </Panel>

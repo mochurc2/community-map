@@ -34,7 +34,6 @@ export function AddPinPanel() {
     handleGenderChange,
     handleEmojiSelect,
     handleSubmit,
-    selectedLocation,
   } = usePinFormContext();
 
   // Get app-level state from context
@@ -45,6 +44,10 @@ export function AddPinPanel() {
     panelPlacement,
     showFullAddForm,
     setShowFullAddForm,
+    crosshairLocation,
+    onConfirmCrosshair,
+    gpsEnabled,
+    locating,
   } = useAppContext();
 
   const ageNumber = Number(form.age);
@@ -52,14 +55,53 @@ export function AddPinPanel() {
     form.age !== "" && (Number.isNaN(ageNumber) || ageNumber < MIN_AGE || ageNumber > MAX_AGE);
   const minExpiryDate = todayDateInput();
 
-  const addPanelIntro = hasSubmitted ? null : (
+  const isMobileCompactAdd = panelPlacement === "bottom" && !showFullAddForm && !hasSubmitted;
+
+  const crosshairCoordsLabel = crosshairLocation
+    ? `${crosshairLocation.lat.toFixed(4)}, ${crosshairLocation.lng.toFixed(4)}`
+    : "Centering…";
+
+  const crosshairRegionLabel = crosshairLocation
+    ? form.city || form.state_province || form.country
+      ? `${form.city || "Unknown area"}${form.state_province ? `, ${form.state_province}` : ""}${
+          form.country || form.country_code ? `, ${form.country || form.country_code}` : ""
+        }`
+      : "Pan or search to refine"
+    : "Pan or search for your city";
+
+  const addPanelIntro = hasSubmitted ? null : isMobileCompactAdd ? (
+    <div className="panel-section">
+      <p className="panel-copy">
+        {gpsEnabled
+          ? "Centered on your device location — you can still move the map to place your pin anywhere. Pins are randomized within 1,500 ft for privacy."
+          : "Move the map to place the pin wherever you want — no GPS required. Pins are randomized within 1,500 ft for privacy."}
+      </p>
+      <div className="location-chip-row">
+        <span className="location-chip">{crosshairCoordsLabel}</span>
+        <span className="location-chip subdued">{crosshairRegionLabel}</span>
+      </div>
+      <button
+        type="button"
+        className="primary"
+        onClick={onConfirmCrosshair}
+        disabled={!crosshairLocation}
+      >
+        Use this spot &amp; continue
+      </button>
+    </div>
+  ) : (
     <div className="panel-section">
       <div className="label location-label">
         <div className="label-heading">
           <span>Location</span>
           <p className="helper-text label-helper">
-            Required. We randomize your pin within 1,500 ft of this spot to help keep your exact
-            location private.
+            {gpsEnabled
+              ? locating
+                ? "Finding your device location… You can also click anywhere on the map to place your pin manually."
+                : panelPlacement === "bottom"
+                  ? "Placed using your device location — you can still move it anytime using the button below. Pins are randomized within 1,500 ft for privacy."
+                  : "Automatically placed at your device location — click anywhere on the map to move it. Pins are randomized within 1,500 ft for privacy."
+              : "Required. Click anywhere on the map to place your pin. We randomize your pin within 1,500 ft of this spot to help keep your exact location private."}
           </p>
         </div>
         <div className="location-chip-row">
@@ -73,20 +115,10 @@ export function AddPinPanel() {
             onClick={() => setShowFullAddForm(false)}
             style={{ display: "inline-flex", width: "fit-content", padding: "0.45rem 0.75rem", fontSize: "0.85rem", marginTop: "0.5rem" }}
           >
-            Reset location
+            Adjust location on map
           </button>
         )}
       </div>
-      {panelPlacement === "bottom" && !showFullAddForm && !hasSubmitted && (
-        <button
-          type="button"
-          className="primary"
-          onClick={() => setShowFullAddForm(true)}
-          disabled={!selectedLocation}
-        >
-          Continue to form
-        </button>
-      )}
     </div>
   );
 
@@ -141,6 +173,7 @@ export function AddPinPanel() {
             <p className="helper-text label-helper">Required. Enter a number between 18 and 120.</p>
             <input
               type="number"
+              inputMode="numeric"
               name="age"
               value={form.age}
               onChange={handleChange}
@@ -209,8 +242,8 @@ export function AddPinPanel() {
               <span>Admin email (private)</span>
             </div>
             <p className="helper-text label-helper">
-              Required. We will email you a private edit/delete link. This email is never shown on the
-              map, and you can update it later using your edit link.
+              Required. This is where we will send your private edit/delete link. This email is
+              never shown on the map.
             </p>
             <input
               type="email"

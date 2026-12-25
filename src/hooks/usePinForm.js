@@ -136,10 +136,10 @@ export function usePinForm({
 
       setForm((prev) => ({
         ...prev,
-        city: result.city || prev.city,
-        state_province: result.stateProvince || prev.state_province,
-        country: result.country || prev.country,
-        country_code: result.countryCode || prev.country_code,
+        city: result.city || "",
+        state_province: result.stateProvince || "",
+        country: result.country || "",
+        country_code: result.countryCode || "",
       }));
     } catch (err) {
       if (err?.name === "AbortError") return;
@@ -280,6 +280,7 @@ export function usePinForm({
       submissionPayload,
       location: selectedLocation,
       hasContactInfo: Object.keys(contactPayload).length > 0,
+      adminEmail: adminEmailNormalized,
     });
   };
 

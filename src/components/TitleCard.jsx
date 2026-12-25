@@ -1,20 +1,28 @@
-import { Info, Plus, Filter, Scissors } from 'lucide-react';
+import { Info, Plus, Search, Scissors } from 'lucide-react';
 import { forwardRef } from 'react';
-import ThemeToggleButton from './ThemeToggleButton';
-import ProjectionToggleButton from './ProjectionToggleButton';
+import SettingsMenu from './SettingsMenu';
 
 /**
  * TitleCard Component
  *
- * The header card with app title and panel toggle buttons.
+ * The header card with app title, panel toggle buttons, and settings menu.
  *
  * @param {Object} props
  * @param {string} props.activePanel - Currently active panel ('info', 'add', 'filter', or null)
  * @param {Function} props.onTogglePanel - Callback to toggle panel (receives panel name)
+ * @param {string} props.projectionMode - Current map projection ('mercator' or 'globe')
+ * @param {Function} props.onToggleProjection - Callback to toggle map projection
  * @param {React.Ref} ref - Forwarded ref to the title card element
  */
 export const TitleCard = forwardRef(function TitleCard(
-  { activePanel, onTogglePanel, projectionMode = "mercator", onToggleProjection = () => {} },
+  {
+    activePanel,
+    onTogglePanel,
+    projectionMode = "mercator",
+    onToggleProjection = () => {},
+    gpsEnabled = false,
+    onToggleGps = () => {},
+  },
   ref
 ) {
   return (
@@ -51,11 +59,15 @@ export const TitleCard = forwardRef(function TitleCard(
           aria-pressed={activePanel === "filter"}
           onClick={() => onTogglePanel("filter")}
         >
-          <Filter size={18} />
-          <span>Filter</span>
+          <Search size={18} />
+          <span>Search</span>
         </button>
-        <ThemeToggleButton />
-        <ProjectionToggleButton projection={projectionMode} onToggle={onToggleProjection} />
+        <SettingsMenu
+          projectionMode={projectionMode}
+          onToggleProjection={onToggleProjection}
+          gpsEnabled={gpsEnabled}
+          onToggleGps={onToggleGps}
+        />
       </div>
     </div>
   );

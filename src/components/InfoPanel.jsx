@@ -81,10 +81,10 @@ export function InfoPanel({
             </div>
           </div>
           <div className="panel-subsection">
-            <span className="eyebrow">Filter what you see</span>
+            <span className="eyebrow">Search and filter</span>
             <p className="panel-copy">
-              Use the filter tool to narrow pins by gender, seeking preferences, interests, or age
-              range. Reset anytime to view everyone again.
+              Use the Search tool to find places, interests, or pins, or open Filters to narrow who
+              you see. Switch to list view anytime to browse and sort by newest or distance.
             </p>
           </div>
           <div className="panel-subsection">
