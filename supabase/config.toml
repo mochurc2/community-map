@@ -371,6 +371,9 @@ verify_jwt = false
 [functions.receive-moderator-email]
 verify_jwt = false
 
+[functions.send-expiry-reminders]
+verify_jwt = false
+
 # [edge_runtime.secrets]
 # secret_key = "env(SECRET_VALUE)"
 
